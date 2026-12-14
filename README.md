@@ -11,7 +11,7 @@ BeatLink captures the Spotify desktop process directly with WASAPI process loopb
   <img src="docs/screenshots/02-live.png" width="330" alt="BeatLink ON AIR">
 </p>
 
-<p align="center"><em>Left: ready, Spotify detected, VB-Cable found. Right: ON AIR in music-only mode (Mic passthrough off).</em></p>
+<p align="center"><em>Left: ready, VB-Cable found. Right: ON AIR with Mic passthrough off (music-only).</em></p>
 
 <p align="center">
   <img src="docs/screenshots/03-setup.png" width="330" alt="VB-Cable setup guide">
@@ -23,7 +23,7 @@ BeatLink captures the Spotify desktop process directly with WASAPI process loopb
 
 ```text
 Spotify ─┐
-         ├─ BeatLink (mix + smart ducking) ──► CABLE Input ──► Discord ──► friends
+         ├─ BeatLink (mix + soft limiter) ──► CABLE Input ──► Discord ──► friends
 Mic ─────┘
 ```
 
@@ -34,6 +34,8 @@ Mic ─────┘
 
 The music runs through a gate controlled by the big button. The microphone path stays open while BeatLink is running if Mic passthrough is enabled; pressing Stop closes the music only.
 
+The music level never changes on its own. Voices, Discord call audio and system sounds do not lower the song. Capture runs through a 3 s ring buffer with an adaptive resampler, and the cable stream is written in exact blocks from a 500 ms WASAPI buffer, so the song stays continuous even when Windows schedules the app late. BeatLink also forces the `CABLE Input` endpoint to 100% and unmuted at start, so nothing upstream attenuates the mix.
+
 If `proc-tap` cannot be imported, BeatLink falls back to desktop loopback through `soundcard`. That path captures everything playing on the selected output device, including Discord, so it is a compatibility fallback rather than the normal mode.
 
 ## Features
@@ -41,8 +43,8 @@ If `proc-tap` cannot be imported, BeatLink falls back to desktop loopback throug
 - **One-button sharing** — Start sharing / Stop sharing, with a clear ON AIR state.
 - **Isolated Spotify capture** — process loopback, not desktop loopback. No Discord echo and no game audio in the cable.
 - **Microphone passthrough** — add your voice to the same cable, with an independent level.
-- **Smart ducking under your voice** — the song drops while you speak and returns smoothly. Depth 0–12 dB, 350 ms hold, 120 Hz detector high-pass, automatic room-noise floor.
-- **Smart ducking under friends' voices** — an independent Discord sidechain lowers the song by about half of the configured depth while friends speak or share their screen.
+- **Hot levels, no hard clipping** — music and mic run from 0% to 200%; anything above 100% passes through a soft limiter instead of clipping.
+- **Constant music level** — no ducking, no sidechain and no level pumping while you or your friends speak.
 - **Device pickers** — choose any output and microphone, or leave both on `Automatic (System)`.
 - **Cable detection** — reports whether VB-Cable is installed and offers a setup guide.
 - **Always on top** — pin the compact frameless window over the game or Discord.
@@ -68,6 +70,9 @@ soundcard==0.4.3
 numpy==2.1.3
 proc-tap==1.1.1
 scipy==1.18.1
+pycaw==20260927
+comtypes==1.5.0
+psutil==7.2.2
 ```
 
 ## Install VB-Cable
@@ -107,30 +112,19 @@ Do not select your physical microphone as the Discord input. Discord must listen
 
 ### Audio levels
 
-- **Music** — Spotify gain inside the mix. Default 90%.
-- **Mic** — microphone gain inside the mix. Default 80%.
+- **Music** — Spotify gain inside the mix. Default 100%, range 0–200%.
+- **Mic** — microphone gain inside the mix. Default 80%, range 0–200%.
 - **Mic passthrough** — off shares music only. On adds your voice. The switch is independent of the music gate.
 
-### Smart ducking
-
-| Control | Default | Range | Behaviour |
-|---|---|---|---|
-| Duck music when speaking | on | on/off | Master switch for both sidechains |
-| Duck depth | 10 dB displayed (9.6 dB actual) | 0–12 dB | Maximum attenuation; the song stays audible |
-| Mic sensitivity | 60% | 0–100% | Higher detects quieter speech |
-| Return speed | 40% (0.63 s) | 0.22–0.90 s | Higher brings the music back faster |
-| Duck under friends' voices | on | on/off | Discord sidechain, about half of the configured depth (max 6 dB) |
-
-The self sidechain needs **Mic passthrough** on, because it uses the same microphone signal. Friends ducking works on its own while the music is live.
-
-The detector ignores bass and rumble below 120 Hz, holds for 350 ms between words, and estimates the room noise floor from the quietest 5% of the last six seconds. A fan, hum or open speaker does not hold the music down. Speech over a loud room still ducks correctly.
+Levels above 100% are boosted and then softly limited, so a quiet track can be raised without hard clipping the cable. Below the limiter knee the signal is untouched. The `CABLE Input` endpoint volume is set to 100% and unmuted when the engine starts; Discord input volume should also stay at 100%.
 
 ## Discord checklist
 
 - Input device is `CABLE Output`, not the physical microphone.
 - Output device is your headphones.
 - Noise Suppression, Echo Cancellation and Automatic Gain Control are off, otherwise Discord will process the song.
-- Use headphones when Mic passthrough is on; otherwise the microphone can hear the speakers and duck the song against itself.
+- Input Volume is 100%.
+- Use headphones when Mic passthrough is on; otherwise open speakers can feed back into the microphone.
 - If friends hear an echo of their own voices, check that BeatLink is in Spotify capture mode, not the desktop fallback.
 
 ## Troubleshooting
@@ -143,7 +137,8 @@ The detector ignores bass and rumble below 120 Hz, holds for 350 ms between word
 | `The microphone is sending no audio` | Check the mic mute switch, Windows microphone privacy, and the selected device. Try another microphone. The warning only appears while ON AIR. |
 | `Spotify is not open` | Start the Spotify desktop app (not the web player) and press the button again. |
 | Spotify is open but no track appears | Start playback once. BeatLink reads the track from the Spotify window title. |
-| Crackling or dropouts | Set Spotify, Discord and the cable to 48 kHz in Windows Sound settings. Close applications that hold the endpoint exclusively. |
+| Song is quiet for friends | Set the Windows volume mixer for BeatLink and Spotify to 100%, `CABLE Input` to 100%, and Discord Input Volume to 100%. BeatLink also sets the cable endpoint to 100% on start. |
+| Crackling or dropouts | Set Spotify, Discord and the cable to 48 kHz in Windows Sound settings. Close applications that hold the endpoint exclusively. Check `beatlink.log` for the reported rate. |
 | App does not open | Confirm Python 3.12 and WebView2 are installed, run `run.bat` from the project folder, then read `beatlink.log`. |
 | Settings look wrong | Close BeatLink and delete `config.json`; the next start uses defaults. |
 | Duplicate BeatLink windows | Close all `pythonw.exe` processes running `app.py`, then start `run.bat` again. |
@@ -155,9 +150,8 @@ The log is written to `beatlink.log` in the project folder. It contains process 
 ```text
 BeatLink/
 ├─ app.py               pywebview API, config, lifecycle, engine start/stop
-├─ audio_engine.py      process/desktop capture, mic mix, render loop, status
-├─ ducking.py           voice detector and ducking DSP
-├─ spotify.py           Spotify/Discord process discovery and track title
+├─ audio_engine.py      process/desktop capture, ring buffer, mix, limiter, render loop
+├─ spotify.py           Spotify process discovery and track title
 ├─ config.py            JSON settings store with defaults
 ├─ list_devices.py      endpoint diagnostic (speakers, mics, cable)
 ├─ run.bat              venv bootstrap and launcher
@@ -179,14 +173,9 @@ BeatLink writes `config.json` next to `app.py` when a setting changes. The file 
 |---|---|---|
 | `output` | `""` | Output device; empty means system default. Used by the desktop fallback. |
 | `mic` | `""` | Microphone; empty means system default. |
-| `music_gain` | `0.9` | Spotify gain, 0–1. |
-| `mic_gain` | `0.8` | Microphone gain, 0–1. |
+| `music_gain` | `1.0` | Spotify gain, 0–2 (0–200%). |
+| `mic_gain` | `0.8` | Microphone gain, 0–2 (0–200%). |
 | `mic_passthrough` | `true` | Mix the microphone into the cable. |
-| `duck_enabled` | `true` | Master ducking switch. |
-| `duck_depth` | `0.8` | 0–1, mapped to 0–12 dB. |
-| `duck_threshold` | `0.4` | 0–1, mapped to −50…−22 dBFS voice threshold. |
-| `duck_release` | `0.4` | 0–1, mapped to 0.90…0.22 s return time. |
-| `duck_friends` | `true` | Discord sidechain. |
 | `on_top` | `false` | Always-on-top window. |
 
 Device names are intentionally empty by default, so a fresh clone stays portable and no hardware identity is stored in the repository.
@@ -196,7 +185,10 @@ Device names are intentionally empty by default, so a fresh clone stays portable
 - Run from a terminal with the virtual environment: `.venv\Scripts\python.exe app.py`.
 - Set `BEATLINK_DEBUG=1` to start pywebview with developer tools enabled.
 - `python list_devices.py` prints every speaker, capture endpoint and the detected cable.
-- `audio_engine.py` keeps the ProcTap callback non-blocking: it only pushes 10 ms blocks into a bounded queue; the worker thread mixes and renders.
+- `audio_engine.py` keeps the ProcTap callback non-blocking: it only pushes 10 ms blocks into a bounded queue; the worker thread drains them into a 3 s ring buffer. Tap creation, rotation and teardown run on a dedicated supervisor thread because constructing a process loopback takes about 0.7 s on Windows and must never stall the render loop.
+- A fractional resampler trims at most ±500 ppm from the ring read rate to absorb the small clock difference between the capture stream and the cable endpoint; the ring stays near 350 ms.
+- The cable player is opened with a 500 ms WASAPI buffer. The worker writes exact-frame 20 ms chunks whenever padding falls below the watermark; `soundcard`'s own `play()` is bypassed because 0.4.3 releases more frames than it fills when a partial block is available.
+- The mix passes through a soft limiter above 0.8 so 200% levels cannot hard-clip.
 - The UI polls status through the pywebview bridge; the engine snapshots per block and validates each device before opening a stream.
 
 ## Privacy

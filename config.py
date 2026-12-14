@@ -2,21 +2,20 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from typing import Any
 
+MAX_GAIN = 2.0
+GAIN_KEYS = frozenset({"music_gain", "mic_gain"})
+
 DEFAULTS: dict[str, Any] = {
     "output": "",
     "mic": "",
-    "music_gain": 0.9,
+    "music_gain": 1.0,
     "mic_gain": 0.8,
     "mic_passthrough": True,
-    "duck_enabled": True,
-    "duck_depth": 0.8,
-    "duck_threshold": 0.4,
-    "duck_release": 0.4,
-    "duck_friends": True,
     "on_top": False,
 }
 
@@ -31,7 +30,8 @@ class ConfigStore:
 
     def load(self) -> None:
         try:
-            with open(self.path, "r", encoding="utf-8") as handle:
+            # utf-8-sig accepts a BOM added by Windows editors and PowerShell.
+            with open(self.path, "r", encoding="utf-8-sig") as handle:
                 raw = json.load(handle)
         except (OSError, ValueError):
             return
@@ -43,9 +43,15 @@ class ConfigStore:
                 self._data[key] = bool(value)
             elif isinstance(default, float):
                 try:
-                    self._data[key] = max(0.0, min(1.0, float(value)))
+                    number = float(value)
                 except (TypeError, ValueError):
                     self._data[key] = default
+                    continue
+                if not math.isfinite(number):
+                    self._data[key] = default
+                    continue
+                upper = MAX_GAIN if key in GAIN_KEYS else 1.0
+                self._data[key] = max(0.0, min(upper, number))
             else:
                 self._data[key] = value if isinstance(value, str) else default
 

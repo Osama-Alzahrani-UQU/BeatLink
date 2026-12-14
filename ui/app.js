@@ -23,11 +23,8 @@
     lastError: "",
     peaks: { music: 0, mic: 0 },
     passthrough: true,
-    duckEnabled: true,
-    duckFriends: true,
     micDead: false,
     saveTimer: null,
-    duckTimer: null,
   };
 
   function toast(text, kind = "info", ttl = 3400) {
@@ -49,33 +46,6 @@
     const max = Number(input.max) || 100;
     const pct = ((Number(input.value) - min) / (max - min)) * 100;
     input.style.setProperty("--fill", `${pct}%`);
-  }
-
-  function duckLabels() {
-    const depth = Number($("rng-duck-depth").value);
-    const sens = Number($("rng-duck-sens").value);
-    const rel = Number($("rng-duck-rel").value);
-    $("duck-depth-val").textContent = `${Math.round(depth * 0.12)} dB`;
-    $("duck-sens-val").textContent = `${sens}%`;
-    $("duck-rel-val").textContent = `${rel}%`;
-  }
-
-  function applyDuckCard() {
-    const card = $("duck-card");
-    const active = state.passthrough || state.duckFriends;
-    card.classList.toggle("muted", !active);
-    card.classList.toggle("off", active && !state.duckEnabled);
-    $("sw-duck").classList.toggle("on", state.duckEnabled);
-    $("sw-duck").setAttribute("aria-checked", state.duckEnabled ? "true" : "false");
-    const friends = $("sw-duck-friends");
-    if (friends) {
-      friends.classList.toggle("on", state.duckFriends);
-      friends.setAttribute("aria-checked", state.duckFriends ? "true" : "false");
-    }
-    const locked = !active || !state.duckEnabled;
-    $("rng-duck-depth").disabled = locked;
-    $("rng-duck-sens").disabled = locked;
-    $("rng-duck-rel").disabled = locked;
   }
 
   function fillSelect(id, values, current) {
@@ -227,35 +197,6 @@
       }
     }
 
-    if (status.duck_enabled !== undefined && !!status.duck_enabled !== state.duckEnabled) {
-      state.duckEnabled = !!status.duck_enabled;
-      applyDuckCard();
-    }
-    if (status.duck_friends !== undefined && !!status.duck_friends !== state.duckFriends) {
-      state.duckFriends = !!status.duck_friends;
-      applyDuckCard();
-    }
-    const sourceReady = state.passthrough || state.duckFriends;
-    const duckActive = state.duckEnabled && running && live && sourceReady;
-    const duckGain = Math.max(0, Math.min(1, Number(status.duck_gain ?? 1)));
-    const reduction = duckActive ? (1 - duckGain) * 100 : 0;
-    const ducking = duckActive && !!status.voice && reduction > 1;
-    $("duck-card").classList.toggle("ducking", ducking);
-    $("duck-bar").style.width = `${Math.max(0, Math.min(100, reduction))}%`;
-    $("duck-state").textContent = !state.duckEnabled
-      ? "Ducking is off"
-      : !sourceReady
-        ? "Enable mic passthrough or friends ducking"
-        : ducking
-          ? status.duck_self_voice
-            ? "Ducking under your voice"
-            : "Ducking under your friends"
-          : running && live
-            ? "Music at full level"
-            : "Ready when you go live";
-    const duckDb = Number(status.duck_db) || 0;
-    $("duck-gain").textContent = ducking && duckDb < -0.2 ? `${duckDb.toFixed(1)} dB` : "0.0 dB";
-
     if (status.error && status.error !== state.lastError) {
       state.lastError = status.error;
       toast(ERRORS[status.error] || "The audio engine reported an error", "error", 4200);
@@ -398,7 +339,6 @@
       state.passthrough = next;
       micSwitch.classList.toggle("on", next);
       micSwitch.setAttribute("aria-checked", next ? "true" : "false");
-      applyDuckCard();
       try {
         await api.set_mic_passthrough(next);
         toast(next ? "Your voice is in the call with the song" : "Mic passthrough off", "ok", 1800);
@@ -406,65 +346,6 @@
         toast("Could not change the mic setting", "error");
       }
     });
-
-    const duckSwitch = $("sw-duck");
-    duckSwitch.addEventListener("click", async () => {
-      const api = bridge();
-      if (!api) return;
-      state.duckEnabled = !state.duckEnabled;
-      applyDuckCard();
-      try {
-        await api.set_duck_enabled(state.duckEnabled);
-        toast(state.duckEnabled ? "Music ducking is on" : "Automatic ducking off", "ok", 1800);
-      } catch (err) {
-        toast("Could not change automatic ducking", "error");
-      }
-    });
-
-    const friendsSwitch = $("sw-duck-friends");
-    if (friendsSwitch) {
-      friendsSwitch.addEventListener("click", async () => {
-        const api = bridge();
-        if (!api) return;
-        state.duckFriends = !state.duckFriends;
-        applyDuckCard();
-        try {
-          await api.set_duck_friends(state.duckFriends);
-          toast(
-            state.duckFriends
-              ? "Music now ducks under your friends' voices"
-              : "Friends ducking off",
-            "ok",
-            1800
-          );
-        } catch (err) {
-          toast("Could not change friends ducking", "error");
-        }
-      });
-    }
-
-    const depthRange = $("rng-duck-depth");
-    const sensRange = $("rng-duck-sens");
-    const relRange = $("rng-duck-rel");
-    for (const input of [depthRange, sensRange, relRange]) {
-      input.addEventListener("input", () => {
-        paintSlider(input);
-        duckLabels();
-      });
-    }
-    const saveDuck = () => {
-      const api = bridge();
-      if (!api) return;
-      window.clearTimeout(state.duckTimer);
-      state.duckTimer = window.setTimeout(() => {
-        api.set_duck_depth(Number(depthRange.value) / 100).catch(() => {});
-        api.set_duck_sensitivity(Number(sensRange.value) / 100).catch(() => {});
-        api.set_duck_release(Number(relRange.value) / 100).catch(() => {});
-      }, 220);
-    };
-    depthRange.addEventListener("change", saveDuck);
-    sensRange.addEventListener("change", saveDuck);
-    relRange.addEventListener("change", saveDuck);
 
     const refreshButton = $("btn-refresh");
     refreshButton.addEventListener("click", async () => {
@@ -540,8 +421,9 @@
       fillSelect("sel-output", data.outputs || [], (data.config || {}).output || "");
       fillSelect("sel-mic", data.mics || [], (data.config || {}).mic || "");
 
-      const music = Math.round(((data.config || {}).music_gain ?? 0.9) * 100);
-      const mic = Math.round(((data.config || {}).mic_gain ?? 0.8) * 100);
+      const cfg = data.config || {};
+      const music = Math.max(0, Math.min(200, Math.round((cfg.music_gain ?? 1.0) * 100)));
+      const mic = Math.max(0, Math.min(200, Math.round((cfg.mic_gain ?? 0.8) * 100)));
       $("rng-music").value = music;
       $("rng-mic").value = mic;
       $("music-val").textContent = `${music}%`;
@@ -549,26 +431,9 @@
       paintSlider($("rng-music"));
       paintSlider($("rng-mic"));
 
-      const cfg = data.config || {};
       state.passthrough = !!cfg.mic_passthrough;
-      state.duckEnabled = !!cfg.duck_enabled;
-      state.duckFriends = cfg.duck_friends !== false;
       $("sw-mic").classList.toggle("on", state.passthrough);
       $("sw-mic").setAttribute("aria-checked", state.passthrough ? "true" : "false");
-
-      const depth = Math.round((cfg.duck_depth ?? 0.8) * 100);
-      const sens = Math.round((1 - (cfg.duck_threshold ?? 0.4)) * 100);
-      const rel = Math.round((cfg.duck_release ?? 0.4) * 100);
-      for (const [input, value] of [
-        [$("rng-duck-depth"), depth],
-        [$("rng-duck-sens"), sens],
-        [$("rng-duck-rel"), rel],
-      ]) {
-        input.value = String(value);
-        paintSlider(input);
-      }
-      duckLabels();
-      applyDuckCard();
 
       applyCaptureMode(data.capture || "spotify");
       applyStatus(data.status);

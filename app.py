@@ -30,13 +30,14 @@ from audio_engine import (  # noqa: E402
     CAPTURE_MODE,
     AudioEngine,
     EngineParams,
+    clamp_gain,
     default_names,
     find_cable,
     list_microphones,
     list_outputs,
 )
 from config import ConfigStore  # noqa: E402
-from spotify import TrackWatcher, find_discord_pid, find_spotify_pid  # noqa: E402
+from spotify import TrackWatcher, find_spotify_pid  # noqa: E402
 
 
 def configure_logging() -> None:
@@ -61,8 +62,6 @@ class Api:
         self._cable_name = ""
         self._lock = threading.Lock()
         self._last_pid_check = 0.0
-        self._last_peer_check = 0.0
-        self._peer_pid = 0
 
     # -- helpers ----------------------------------------------------------
     def _detect_cable(self):
@@ -84,36 +83,13 @@ class Api:
             self._engine.set_spotify_pid(pid)
         return self._engine.spotify_pid
 
-    def _discord_pid(self, force: bool = False) -> int:
-        """Refresh the Discord root PID used as the friend-voice sidechain."""
-        now = time.monotonic()
-        interval = 4.0 if self._engine.music_on else 8.0
-        if force or now - self._last_peer_check >= interval:
-            self._last_peer_check = now
-            try:
-                pid = find_discord_pid()
-            except Exception:
-                logging.exception("Discord PID lookup failed")
-                pid = 0
-            self._peer_pid = pid
-            self._engine.set_peer_pid(
-                pid, bool(self._cfg.get("duck_friends", True))
-            )
-        return self._peer_pid
-
     def _params(self) -> EngineParams:
         return EngineParams(
             output=str(self._cfg.get("output", "")),
             mic=str(self._cfg.get("mic", "")),
-            music_gain=float(self._cfg.get("music_gain", 0.9)),
-            mic_gain=float(self._cfg.get("mic_gain", 0.8)),
+            music_gain=clamp_gain(self._cfg.get("music_gain", 1.0)),
+            mic_gain=clamp_gain(self._cfg.get("mic_gain", 0.8)),
             mic_passthrough=bool(self._cfg.get("mic_passthrough", True)),
-            duck_enabled=bool(self._cfg.get("duck_enabled", True)),
-            duck_depth=float(self._cfg.get("duck_depth", 0.8)),
-            duck_threshold=float(self._cfg.get("duck_threshold", 0.4)),
-            duck_release=float(self._cfg.get("duck_release", 0.4)),
-            peer_pid=self._discord_pid(force=True),
-            duck_friends=bool(self._cfg.get("duck_friends", True)),
         )
 
     def _start_engine(self) -> None:
@@ -175,8 +151,6 @@ class Api:
     def get_status(self) -> dict:
         if CAPTURE_MODE == "spotify":
             self._spotify_pid()
-        if self._engine.is_running:
-            self._discord_pid()
         status = self._engine.status()
         status["spotify_found"] = (
             self._engine.spotify_pid > 0 if CAPTURE_MODE == "spotify" else True
@@ -240,8 +214,8 @@ class Api:
         return self.get_status()
 
     def set_gains(self, music: float, mic: float) -> dict:
-        music_value = max(0.0, min(1.0, float(music)))
-        mic_value = max(0.0, min(1.0, float(mic)))
+        music_value = clamp_gain(music)
+        mic_value = clamp_gain(mic)
         self._engine.music_gain = music_value
         self._engine.mic_gain = mic_value
         self._cfg.update({"music_gain": music_value, "mic_gain": mic_value})
@@ -252,37 +226,6 @@ class Api:
         self._cfg.set("mic_passthrough", value)
         self._engine.mic_passthrough = value
         return {"mic_passthrough": value}
-
-    def set_duck_enabled(self, enabled: bool) -> dict:
-        value = bool(enabled)
-        self._cfg.set("duck_enabled", value)
-        self._engine.set_duck(enabled=value)
-        return {"duck_enabled": value}
-
-    def set_duck_depth(self, value: float) -> dict:
-        depth = max(0.0, min(1.0, float(value)))
-        self._cfg.set("duck_depth", depth)
-        self._engine.set_duck(depth=depth)
-        return {"duck_depth": depth}
-
-    def set_duck_sensitivity(self, value: float) -> dict:
-        sensitivity = max(0.0, min(1.0, float(value)))
-        threshold = 1.0 - sensitivity
-        self._cfg.set("duck_threshold", threshold)
-        self._engine.set_duck(threshold=threshold)
-        return {"duck_threshold": threshold}
-
-    def set_duck_release(self, value: float) -> dict:
-        release = max(0.0, min(1.0, float(value)))
-        self._cfg.set("duck_release", release)
-        self._engine.set_duck(release=release)
-        return {"duck_release": release}
-
-    def set_duck_friends(self, enabled: bool) -> dict:
-        value = bool(enabled)
-        self._cfg.set("duck_friends", value)
-        self._engine.set_peer_pid(self._peer_pid, value)
-        return {"duck_friends": value}
 
     def set_on_top(self, enabled: bool) -> dict:
         value = bool(enabled)
@@ -332,7 +275,7 @@ def main() -> None:
         url=os.path.join(BASE_DIR, "ui", "index.html"),
         js_api=api,
         width=484,
-        height=960,
+        height=800,
         frameless=True,
         easy_drag=False,
         resizable=False,

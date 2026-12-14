@@ -9,9 +9,20 @@ Two capture paths:
   ProcTap is unavailable. It captures everything playing on the chosen output,
   including Discord, which is why it is a fallback and not a mode.
 
-The cable player and the microphone recorder live on one worker thread. The
-ProcTap callback only pushes 10 ms blocks into a bounded queue; the worker mixes
-them, so no blocking call ever runs inside the capture callback.
+Threading model:
+
+* ProcTap callbacks (or the desktop-loopback capture thread) push raw blocks
+  into a bounded queue. They never touch the ring or the output device.
+* The worker thread owns the music ring, the microphone reader and the cable
+  player. It drains the capture queue into the ring, keeps about 130 ms queued
+  in the 500 ms WASAPI buffer, and renders fixed 20 ms chunks only when the
+  device has room. Writes are exact-frame writes; nothing is padded, trimmed
+  or dropped on partial availability.
+* A fractional resampler with +/-500 ppm trim absorbs the clock difference
+  between the capture stream and the endpoint, so the ring stays near 350 ms
+  and never needs a skip.
+
+The music gain is constant while ON AIR. There is no ducking and no sidechain.
 """
 from __future__ import annotations
 
@@ -26,8 +37,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import soundcard as sc
-
-from ducking import DuckSettings, VoiceDuck
+from soundcard.mediafoundation import _ffi
 
 try:
     from proctap import ProcessAudioCapture
@@ -35,29 +45,38 @@ except Exception:  # missing wheel or unsupported platform
     ProcessAudioCapture = None
 
 # -- world values ---------------------------------------------------------
+RATE_CANDIDATES = (48000, 44100)
+TAP_RATE = 48000
 CHUNK_MS = 20
 MIC_TRIM = 0.85
-MIC_DEAD_PEAK = 0.0015     # digital silence, not room noise
-MIC_DEAD_HOLD_S = 3.0      # sustained silence before the UI calls it
-FADE_PER_CHUNK = 0.30
-RATE_CANDIDATES = (48000, 44100)
+MIC_DEAD_PEAK = 0.0015      # digital silence, not room noise
+MIC_DEAD_HOLD_S = 3.0       # sustained silence before the UI calls it
+FADE_PER_CHUNK = 0.50       # only the ON AIR gate uses this; never mid-song
+SNAP_EPS = 0.002
+MAX_GAIN = 2.0              # 0..200 % for music and mic
+LIMITER_KNEE = 0.80         # linear below this, tanh soft knee up to 1.0
 CABLE_HINTS = ("cable input", "voicemeeter input", "voicemeeter aux input")
 STOP_TIMEOUT_S = 5.0
-TAP_RATE = 48000
-TAP_PREFILL_BLOCKS = 24    # ~240 ms of music ready before the first mixed block
-TAP_PREFILL_TIMEOUT_S = 2.0
-TAP_QUEUE_MAX = 160        # ~1.6 s of 10 ms tap blocks before the producer drops
-TAP_QUEUE_TARGET = 32      # keep ~320 ms of music buffered so jitter never starves
-TAP_QUEUE_HIGH = 96        # trim only above ~960 ms; never chop a phrase
-PEER_QUEUE_MAX = 48        # Discord blocks at ~10 ms each
-PEER_DEPTH_RATIO = 0.5     # friends duck at half the self depth
-PEER_DEPTH_MAX = 0.5       # never more than 6 dB for a friend's voice
-PEER_THRESHOLD = 0.50      # ~-36 dBFS, friends are loud and clean
-TAP_HOLD_BLOCKS = 6        # repeat-and-fade when the tap starves mid-song
-TAP_HOLD_DECAY = 0.85
-MIC_QUEUE_MAX = 8          # mic blocks buffered ahead of the mixer
-SLEEP_SLACK_S = 0.0005     # spin this last bit instead of oversleeping
-RENDER_BUFFER_BLOCKS = 3   # device buffer depth; work overlaps the drain
+
+# -- music ring (all values in native capture frames / seconds) -----------
+MUSIC_RING_S = 3.0          # ring capacity; drift correction keeps it near target
+MUSIC_PREFILL_S = 0.30      # lead before the music gate opens
+MUSIC_TARGET_S = 0.35       # PLL set point
+MUSIC_BAND_S = 0.08         # level error that produces full trim
+MUSIC_TRIM = 0.0005         # max ratio trim, 500 ppm = 0.05 % pitch
+PREFILL_TIMEOUT_S = 2.0     # start with a partial lead if some audio is flowing
+HOLD_CHUNKS = 10            # bridge a stopped capture instead of a hard hole
+HOLD_DECAY = 0.80
+CAP_QUEUE_MAX = 400         # blocks queued by the capture producer
+
+# -- output device buffer -------------------------------------------------
+DEVICE_BUFFER_MS = 500      # requested WASAPI shared buffer; headroom for stalls
+DEVICE_LOW_RATIO = 0.10     # top up when padding falls to 10 % of the buffer
+DEVICE_TARGET_RATIO = 0.26  # keep ~130 ms queued: 150 ms scheduling margin, low mic latency
+CONTROL_TICK_S = 0.004      # idle poll while the device has plenty queued
+MAX_FILL_CHUNKS = 32        # per-wakeup cap; 32 x 20 ms covers the whole buffer
+MIC_QUEUE_MAX = 32          # 640 ms of 20 ms blocks; absorbs render bursts
+BUFFER_MIN_UNSET = 1 << 30
 
 CAPTURE_SPOTIFY = "spotify"
 CAPTURE_SYSTEM = "system"
@@ -74,15 +93,19 @@ class DeviceInfo:
 class EngineParams:
     output: str = ""
     mic: str = ""
-    music_gain: float = 0.9
+    music_gain: float = 1.0
     mic_gain: float = 0.8
     mic_passthrough: bool = False
-    duck_enabled: bool = True
-    duck_depth: float = 0.8
-    duck_threshold: float = 0.4
-    duck_release: float = 0.4
-    peer_pid: int = 0
-    duck_friends: bool = True
+
+
+def clamp_gain(value: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    return max(0.0, min(MAX_GAIN, number))
 
 
 def list_outputs() -> list[DeviceInfo]:
@@ -142,6 +165,53 @@ def default_names() -> tuple[str, str]:
     return (speaker.name if speaker else "", mic.name if mic else "")
 
 
+def set_cable_endpoint_volume() -> bool:
+    """Force the cable render endpoint to 100 % and unmuted, so nothing upstream lowers the mix."""
+    comtypes = None
+    initialized = False
+    try:
+        import comtypes
+        from pycaw.constants import DEVICE_STATE, EDataFlow
+        from pycaw.utils import AudioUtilities
+
+        try:
+            comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+            initialized = True
+        except OSError:
+            # The thread already owns an apartment (for example STA from the
+            # comtypes import hook); COM is usable, just do not uninitialize it.
+            initialized = False
+
+        def _apply() -> bool:
+            devices = AudioUtilities.GetAllDevices(
+                data_flow=EDataFlow.eRender.value,
+                device_state=DEVICE_STATE.ACTIVE.value,
+            )
+            for device in devices:
+                name = (device.FriendlyName or "").lower()
+                if not any(hint in name for hint in CABLE_HINTS):
+                    continue
+                volume = device.EndpointVolume
+                volume.SetMasterVolumeLevelScalar(1.0, None)
+                volume.SetMute(0, None)
+                logging.info("Cable endpoint volume set to 100%%: %s", device.FriendlyName)
+                return True
+            logging.info("Cable endpoint not found for volume adjustment")
+            return False
+
+        # Release every COM wrapper inside _apply before CoUninitialize runs.
+        return _apply()
+    except Exception as exc:
+        logging.info("Cable endpoint volume adjustment unavailable: %s", exc)
+        return False
+    finally:
+        if initialized and comtypes is not None:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+
 def _boost_current_thread() -> None:
     try:
         kernel32 = ctypes.windll.kernel32
@@ -151,7 +221,7 @@ def _boost_current_thread() -> None:
 
 
 def _begin_timer() -> None:
-    """1 ms scheduler resolution; without it every 20 ms block oversleeps."""
+    """1 ms scheduler resolution so control sleeps stay short."""
     try:
         ctypes.windll.winmm.timeBeginPeriod(1)
     except Exception:
@@ -188,8 +258,112 @@ def _as_stereo(block, frames: int | None = None) -> np.ndarray:
     return data
 
 
+def _soft_limit(signal: np.ndarray) -> np.ndarray:
+    """Transparent below the knee, smoothly bounded below 1.0 above it."""
+    magnitude = np.abs(signal)
+    mask = magnitude > LIMITER_KNEE
+    if not bool(np.any(mask)):
+        return signal
+    out = np.array(signal, dtype=np.float64, copy=True)
+    span = 1.0 - LIMITER_KNEE
+    out[mask] = np.sign(signal[mask]) * (
+        LIMITER_KNEE + span * np.tanh((magnitude[mask] - LIMITER_KNEE) / span)
+    )
+    return out
+
+
+def _write_exact(player, data: np.ndarray) -> None:
+    """Write exactly ``len(data)`` frames into the WASAPI render buffer.
+
+    ``soundcard`` 0.4.3's ``_Player.play`` releases every currently available
+    frame even when fewer samples were handed in, which injects uninitialized
+    samples on a partially filled buffer. Writing the render buffer directly
+    keeps every frame accounted for. The dependency is pinned to 0.4.3.
+    """
+    frames = int(data.shape[0])
+    if frames <= 0:
+        return
+    block = np.ascontiguousarray(data, dtype=np.float32)
+    if not block.flags.c_contiguous:
+        block = block.copy()
+    buffer = player._render_buffer(frames)
+    ctypes.memmove(int(_ffi.cast("uintptr_t", buffer[0])), block.ctypes.data, block.nbytes)
+    player._render_release(frames)
+
+
+class _FrameRing:
+    """Float32 stereo ring with a fractional read head; worker thread only."""
+
+    def __init__(self, capacity: int, channels: int = 2) -> None:
+        self._capacity = max(1, int(capacity))
+        self._data = np.zeros((self._capacity, channels), dtype=np.float32)
+        self._written = 0
+        self._read = 0.0
+        self._overflows = 0
+
+    @property
+    def level(self) -> float:
+        return self._written - self._read
+
+    @property
+    def overflows(self) -> int:
+        return self._overflows
+
+    def clear(self) -> None:
+        self._written = 0
+        self._read = 0.0
+
+    def push(self, block: np.ndarray) -> None:
+        data = np.asarray(block, dtype=np.float32)
+        if data.ndim == 1:
+            data = data[:, None]
+        if data.shape[1] == 1:
+            data = np.repeat(data, 2, axis=1)
+        elif data.shape[1] > 2:
+            data = data[:, :2]
+        if not np.all(np.isfinite(data)):
+            data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+        frames = int(data.shape[0])
+        if frames <= 0:
+            return
+        if frames > self._capacity:
+            data = data[-self._capacity:]
+            frames = self._capacity
+        if self._written - self._read + frames > self._capacity:
+            # The render side stalled long enough to fill the ring; skip the
+            # oldest frames rather than overwrite unread audio.
+            self._read = max(self._read, float(self._written + frames - self._capacity))
+            self._overflows += 1
+        start = self._written % self._capacity
+        end = start + frames
+        if end <= self._capacity:
+            self._data[start:end] = data
+        else:
+            first = self._capacity - start
+            self._data[start:] = data[:first]
+            self._data[: end - self._capacity] = data[first:]
+        self._written += frames
+
+    def read(self, frames: int, ratio: float) -> np.ndarray | None:
+        """Return ``frames`` resampled frames, or None when the ring is short."""
+        if frames <= 0:
+            return np.zeros((0, 2), dtype=np.float32)
+        last_pos = self._read + (frames - 1) * ratio
+        required = int(math.floor(last_pos)) + 2
+        if required > self._written:
+            return None
+        positions = self._read + np.arange(frames, dtype=np.float64) * ratio
+        base = np.floor(positions).astype(np.int64)
+        frac = (positions - base).astype(np.float32)[:, None]
+        a = self._data[base % self._capacity]
+        b = self._data[(base + 1) % self._capacity]
+        out = a + (b - a) * frac
+        self._read += frames * ratio
+        return out.astype(np.float32, copy=False)
+
+
 class AudioEngine:
-    """One worker thread owns every audio context: capture, mix, render."""
+    """One worker thread owns the ring, the mix and the cable render stream."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -198,11 +372,9 @@ class AudioEngine:
         self._params = EngineParams()
         self._running = False
         self._music_on = False
-        self._music_gain = 0.9
+        self._music_gain = 1.0
         self._mic_gain = 0.8
         self._mic_passthrough = False
-        self._duck_settings = DuckSettings()
-        self._duck: VoiceDuck | None = None
         self._level = 0.0
         self._peak_music = 0.0
         self._peak_mic = 0.0
@@ -210,25 +382,47 @@ class AudioEngine:
         self._mic_dead = False
         self._xruns = 0
         self._starved = 0
-        self._partial = 0
-        self._tap_low = 1 << 30
+        self._buffer_ms = 0
+        self._buffer_min_ms = 0
+        self._device_ms = 0
+        self._device_min_ms = 0
+        self._run_started = 0.0
         self._rate = 0
+        self._out_rate = 0
         self._error = ""
         self._error_detail = ""
         self._spotify_pid = 0
-        self._tap = None
-        self._tap_queue: queue.Queue[np.ndarray] | None = None
-        self._tap_carry = _empty_block()
-        self._tap_last: np.ndarray | None = None
-        self._tap_hold = 0
+        self._cable_volume_ok = False
+        # capture side
+        self._tap_lock = threading.Lock()
+        self._tap_cond = threading.Condition(self._tap_lock)
+        self._tap_supervisor: threading.Thread | None = None
+        self._tap_stop_flag = False
+        self._tap_want_token = 0
+        self._tap_want_pid = 0
+        self._tap_events: list[tuple] = []
+        self._tap_requested_pid = 0
+        self._tap_token = 0
+        self._tap_active = False
+        self._cap_queue: queue.Queue[np.ndarray] | None = None
+        self._cap_stop = threading.Event()
+        self._cap_thread: threading.Thread | None = None
+        self._system_recorder = None
+        # music flow state
+        self._ring: _FrameRing | None = None
+        self._native_rate = TAP_RATE
+        self._flow_active = False
+        self._waiting_music = False
+        self._music_flow = False
+        self._wait_started = 0.0
+        self._music_last: np.ndarray | None = None
+        self._music_hold = 0
+        # mic side
         self._mic_queue: queue.Queue[np.ndarray] | None = None
         self._mic_stop = threading.Event()
         self._mic_thread: threading.Thread | None = None
-        self._peer_pid = 0
-        self._peer_enabled = True
-        self._peer_tap = None
-        self._peer_queue: queue.Queue[np.ndarray] | None = None
-        self._peer_duck: VoiceDuck | None = None
+        # output side
+        self._pending_out = _empty_block()
 
     # -- public state -----------------------------------------------------
     @property
@@ -249,7 +443,7 @@ class AudioEngine:
 
     @music_gain.setter
     def music_gain(self, value: float) -> None:
-        self._music_gain = max(0.0, min(1.0, float(value)))
+        self._music_gain = clamp_gain(value)
 
     @property
     def mic_gain(self) -> float:
@@ -257,7 +451,7 @@ class AudioEngine:
 
     @mic_gain.setter
     def mic_gain(self, value: float) -> None:
-        self._mic_gain = max(0.0, min(1.0, float(value)))
+        self._mic_gain = clamp_gain(value)
 
     @property
     def mic_passthrough(self) -> bool:
@@ -274,58 +468,6 @@ class AudioEngine:
             value = 0
         self._spotify_pid = max(0, value)
 
-    def set_peer_pid(self, pid: int, enabled: bool = True) -> None:
-        """Discord root PID used as a second sidechain; 0 disables it."""
-        try:
-            value = int(pid)
-        except (TypeError, ValueError):
-            value = 0
-        self._peer_pid = max(0, value)
-        self._peer_enabled = bool(enabled)
-
-    def set_duck_friends(self, enabled: bool) -> None:
-        self._peer_enabled = bool(enabled)
-
-    def _peer_settings(self) -> DuckSettings:
-        depth = min(PEER_DEPTH_MAX, self._duck_settings.depth * PEER_DEPTH_RATIO)
-        return DuckSettings(
-            enabled=self._duck_settings.enabled,
-            depth=depth,
-            threshold=PEER_THRESHOLD,
-            release=self._duck_settings.release,
-        )
-
-    def set_duck(
-        self,
-        enabled: bool | None = None,
-        depth: float | None = None,
-        threshold: float | None = None,
-        release: float | None = None,
-    ) -> DuckSettings:
-        """Update the sidechain settings; safe while the worker is running."""
-        current = self._duck_settings
-        self._duck_settings = DuckSettings(
-            enabled=current.enabled if enabled is None else bool(enabled),
-            depth=current.depth if depth is None else max(0.0, min(1.0, float(depth))),
-            threshold=(
-                current.threshold
-                if threshold is None
-                else max(0.0, min(1.0, float(threshold)))
-            ),
-            release=(
-                current.release
-                if release is None
-                else max(0.0, min(1.0, float(release)))
-            ),
-        )
-        duck = self._duck
-        if duck is not None:
-            duck.configure(self._duck_settings)
-        peer = self._peer_duck
-        if peer is not None:
-            peer.configure(self._peer_settings())
-        return self._duck_settings
-
     # -- lifecycle --------------------------------------------------------
     def start(self, params: EngineParams) -> dict:
         previous = self._thread
@@ -339,31 +481,24 @@ class AudioEngine:
             previous.join(timeout=STOP_TIMEOUT_S)
         with self._lock:
             self._params = params
-            self._music_gain = max(0.0, min(1.0, float(params.music_gain)))
-            self._mic_gain = max(0.0, min(1.0, float(params.mic_gain)))
+            self._music_gain = clamp_gain(params.music_gain)
+            self._mic_gain = clamp_gain(params.mic_gain)
             self._mic_passthrough = bool(params.mic_passthrough)
-            self._duck_settings = DuckSettings(
-                enabled=bool(params.duck_enabled),
-                depth=max(0.0, min(1.0, float(params.duck_depth))),
-                threshold=max(0.0, min(1.0, float(params.duck_threshold))),
-                release=max(0.0, min(1.0, float(params.duck_release))),
-            )
-            if self._duck is not None:
-                self._duck.configure(self._duck_settings)
-            if self._peer_duck is not None:
-                self._peer_duck.configure(self._peer_settings())
-            self._peer_pid = max(0, int(params.peer_pid))
-            self._peer_enabled = bool(params.duck_friends)
             if self._thread is not None and self._thread.is_alive():
                 return self.status()
             self._stop.clear()
             self._error = ""
             self._error_detail = ""
             self._level = 0.0
+            self._peak_music = 0.0
+            self._peak_mic = 0.0
             self._xruns = 0
             self._starved = 0
-            self._partial = 0
-            self._tap_low = 1 << 30
+            self._buffer_ms = 0
+            self._buffer_min_ms = 0
+            self._device_ms = 0
+            self._device_min_ms = 0
+            self._pending_out = _empty_block()
             self._thread = threading.Thread(
                 target=self._run, name="BeatLinkAudio", daemon=True
             )
@@ -374,6 +509,7 @@ class AudioEngine:
         with self._lock:
             self._stop.set()
             self._mic_stop.set()
+            self._cap_stop.set()
             thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=STOP_TIMEOUT_S)
@@ -393,14 +529,6 @@ class AudioEngine:
         return self._music_on
 
     def status(self) -> dict:
-        duck = self._duck
-        peer = self._peer_duck
-        gain = (duck.gain if duck is not None else 1.0) * (
-            peer.gain if peer is not None else 1.0
-        )
-        voice = bool(duck.voice) if duck is not None else False
-        if peer is not None and peer.voice:
-            voice = True
         return {
             "running": self._running,
             "music_on": self._music_on,
@@ -411,29 +539,21 @@ class AudioEngine:
             "error_detail": self._error_detail,
             "source": CAPTURE_MODE,
             "spotify_pid": self._spotify_pid,
-            "tap": self._tap is not None,
-            "peer": self._peer_tap is not None,
-            "peer_pid": self._peer_pid,
-            "duck_enabled": bool(self._duck_settings.enabled),
-            "duck_friends": self._peer_enabled,
-            "duck_gain": round(gain, 3),
-            "duck_db": round(max(-80.0, 20.0 * math.log10(max(gain, 1e-4))), 1),
-            "duck_self_gain": round(duck.gain if duck is not None else 1.0, 3),
-            "duck_peer_gain": round(peer.gain if peer is not None else 1.0, 3),
-            "duck_self_voice": bool(duck.voice) if duck is not None else False,
-            "duck_peer_voice": bool(peer.voice) if peer is not None else False,
-            "duck_level_db": round(duck.level_db if duck is not None else -70.0, 1),
-            "duck_floor_db": round(duck.noise_db if duck is not None else -70.0, 1),
-            "voice": voice,
+            "tap": self._tap_active,
             "mic_dead": self._mic_dead,
             "mic_passthrough": self._mic_passthrough,
             "xruns": self._xruns,
             "starved": self._starved,
-            "partial": self._partial,
-            "tap_low": self._tap_low,
+            "buffer_ms": self._buffer_ms,
+            "buffer_min_ms": (
+                0 if self._buffer_min_ms == BUFFER_MIN_UNSET else self._buffer_min_ms
+            ),
+            "device_ms": self._device_ms,
+            "device_min_ms": self._device_min_ms,
+            "cable_volume": self._cable_volume_ok,
         }
 
-    # -- worker -----------------------------------------------------------
+    # -- error and health -------------------------------------------------
     def _fail(self, code: str, detail: str = "") -> None:
         self._error = code
         self._error_detail = detail
@@ -472,363 +592,361 @@ class AudioEngine:
                 MIC_DEAD_HOLD_S,
             )
 
-    def _open_streams(self, stack: ExitStack, loopback, mic, cable, rate: int):
-        recorder = None
-        if loopback is not None:
-            recorder = stack.enter_context(loopback.recorder(samplerate=rate, channels=2))
-        mic_recorder = None
-        if mic is not None:
-            mic_recorder = stack.enter_context(mic.recorder(samplerate=rate, channels=1))
-        chunk = max(1, rate * CHUNK_MS // 1000)
-        player = stack.enter_context(
-            cable.player(
-                samplerate=rate,
-                channels=2,
-                blocksize=chunk * RENDER_BUFFER_BLOCKS,
-            )
-        )
-        return recorder, mic_recorder, player
-
-    def _start_tap(self) -> bool:
-        """Create and start the process loopback; worker thread only."""
-        pid = self._spotify_pid
-        if not pid or ProcessAudioCapture is None:
-            return False
-
-        blocks: queue.Queue[np.ndarray] = queue.Queue(maxsize=TAP_QUEUE_MAX)
-        channel_count = {"value": 2}
-
-        def on_data(pcm: bytes, _frames: int) -> None:
-            try:
-                samples = np.frombuffer(pcm, dtype=np.float32)
-                channels = channel_count["value"]
-                if samples.size < channels:
-                    return
-                usable = samples[: samples.size - (samples.size % channels)]
-                block = np.array(usable.reshape(-1, channels), dtype=np.float32, copy=True)
-                if channels == 1:
-                    block = np.repeat(block, 2, axis=1)
-                elif channels > 2:
-                    block = block[:, :2]
-                np.nan_to_num(block, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-            except Exception:
-                return
-            try:
-                blocks.put_nowait(block)
-            except queue.Full:
-                try:
-                    blocks.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    blocks.put_nowait(block)
-                except queue.Full:
-                    pass
-
-        tap = None
+    # -- capture ----------------------------------------------------------
+    @staticmethod
+    def _enqueue(queue_obj: queue.Queue[np.ndarray], block: np.ndarray) -> None:
         try:
-            tap = ProcessAudioCapture(pid, on_data=on_data)
+            queue_obj.put_nowait(block)
+        except queue.Full:
             try:
-                channel_count["value"] = max(1, int(tap.format.get("channels", 2) or 2))
-            except Exception:
-                channel_count["value"] = 2
-            backend = getattr(tap, "_backend", None)
-            native = getattr(backend, "_native", None)
-            if native is not None:
-                is_specific = getattr(native, "is_process_specific", None)
-                if callable(is_specific) and not is_specific():
-                    detail = ""
-                    get_error = getattr(native, "get_last_error", None)
-                    if callable(get_error):
-                        try:
-                            detail = str(get_error() or "")
-                        except Exception:
-                            detail = ""
-                    raise RuntimeError(
-                        detail or "process loopback unavailable; system fallback refused"
-                    )
-            tap.start()
-        except Exception as exc:
-            if tap is not None:
-                try:
-                    tap.close()
-                except Exception:
-                    pass
-            self._tap = None
-            self._tap_queue = None
-            self._tap_carry = _empty_block()
-            self._tap_last = None
-            self._tap_hold = 0
-            self._music_on = False
-            self._error = "spotify_capture_failed"
-            self._error_detail = f"PID {pid}: {exc}"
-            return False
-
-        self._tap = tap
-        self._tap_queue = blocks
-        self._tap_carry = _empty_block()
-        self._error = ""
-        self._error_detail = ""
-        return True
-
-    def _stop_tap(self) -> None:
-        """Stop the process loopback; worker thread only."""
-        tap = self._tap
-        self._tap = None
-        self._tap_queue = None
-        self._tap_carry = _empty_block()
-        self._tap_last = None
-        self._tap_hold = 0
-        if tap is not None:
+                queue_obj.get_nowait()
+            except queue.Empty:
+                pass
             try:
-                tap.close()
-            except Exception:
+                queue_obj.put_nowait(block)
+            except queue.Full:
                 pass
 
-    def _sync_peer(self) -> None:
-        """Start or stop the Discord sidechain as the call state changes."""
-        want = (
-            self._music_on
-            and self._peer_enabled
-            and self._peer_pid > 0
-            and self._duck_settings.enabled
-        )
-        if not want:
-            if self._peer_tap is not None:
-                self._stop_peer_tap()
-            return
-        if self._peer_tap is not None and self._peer_tap.pid != self._peer_pid:
-            self._stop_peer_tap()
-        if self._peer_tap is None:
-            self._start_peer_tap()
+    def _tap_supervisor_loop(self) -> None:
+        """Own the ProcTap lifecycle off the render thread.
 
-    def _start_peer_tap(self) -> bool:
-        pid = self._peer_pid
-        if not pid or ProcessAudioCapture is None:
-            return False
-
-        blocks: queue.Queue[np.ndarray] = queue.Queue(maxsize=PEER_QUEUE_MAX)
-        channel_count = {"value": 2}
-
-        def on_data(pcm: bytes, _frames: int) -> None:
-            try:
-                samples = np.frombuffer(pcm, dtype=np.float32)
-                channels = channel_count["value"]
-                if samples.size < channels:
-                    return
-                usable = samples[: samples.size - (samples.size % channels)]
-                block = np.array(usable.reshape(-1, channels), dtype=np.float32, copy=True)
-                if channels == 1:
-                    block = np.repeat(block, 2, axis=1)
-                elif channels > 2:
-                    block = block[:, :2]
-                np.nan_to_num(block, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-            except Exception:
-                return
-            try:
-                blocks.put_nowait(block)
-            except queue.Full:
-                try:
-                    blocks.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    blocks.put_nowait(block)
-                except queue.Full:
-                    pass
-
-        tap = None
-        try:
-            tap = ProcessAudioCapture(pid, on_data=on_data)
-            try:
-                channel_count["value"] = max(1, int(tap.format.get("channels", 2) or 2))
-            except Exception:
-                channel_count["value"] = 2
-            tap.start()
-        except Exception as exc:
-            if tap is not None:
-                try:
-                    tap.close()
-                except Exception:
-                    pass
-            logging.info("Discord sidechain unavailable (pid %s): %s", pid, exc)
-            self._peer_pid = 0
-            return False
-
-        self._peer_tap = tap
-        self._peer_queue = blocks
-        logging.info("Discord sidechain attached, pid=%s", pid)
-        return True
-
-    def _stop_peer_tap(self) -> None:
-        tap = self._peer_tap
-        self._peer_tap = None
-        self._peer_queue = None
-        if tap is not None:
-            try:
-                tap.close()
-            except Exception:
-                pass
-
-    def _read_peer(self) -> np.ndarray | None:
-        blocks = self._peer_queue
-        if blocks is None:
-            return None
-        latest = None
-        while True:
-            try:
-                latest = blocks.get_nowait()
-            except queue.Empty:
-                break
-        if latest is None:
-            return None
-        mono = np.asarray(latest, dtype=np.float64).mean(axis=1)
-        return np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
-
-    def _sync_tap(self) -> None:
-        """Keep the process loopback aligned with the toggle and the PID."""
-        if self._music_on:
-            if self._spotify_pid <= 0:
-                self._stop_tap()
-                self._music_on = False
-                self._error = "spotify_missing"
-                self._error_detail = "Spotify.exe is not running"
-                return
-            if self._tap is not None and self._tap.pid != self._spotify_pid:
-                self._stop_tap()
-            if self._tap is None:
-                self._start_tap()
-                self._prefill_tap()
-        # Off is handled after the music gate reaches silence in _run, so the
-        # ProcTap close join cannot stall the render mid-fade.
-
-    def _prefill_tap(self) -> None:
-        """Wait until the music queue holds a few blocks before mixing.
-
-        The tap delivers 10 ms blocks in real time. Starting the mix on an
-        empty queue means the first scheduling hiccup repeats the last block,
-        which is heard as a stutter; a quarter second of lead removes it.
-        """
-        blocks = self._tap_queue
-        if blocks is None:
-            return
-        deadline = time.perf_counter() + TAP_PREFILL_TIMEOUT_S
-        while (
-            time.perf_counter() < deadline
-            and blocks.qsize() < TAP_PREFILL_BLOCKS
-            and self._music_on
-            and not self._stop.is_set()
-        ):
-            time.sleep(0.004)
-
-    def _read_tap(self, frames: int, rate: int) -> np.ndarray:
-        blocks = self._tap_queue
-        if blocks is None:
-            return np.zeros((frames, 2), dtype=np.float64)
-        backlog = blocks.qsize()
-        if backlog < self._tap_low:
-            self._tap_low = backlog
-        if backlog > TAP_QUEUE_HIGH:
-            # Rare clock-drift resync. Chopping at 80 ms was audible; the queue
-            # now rides ~320 ms and only trims when it exceeds a full second.
-            for _ in range(backlog - TAP_QUEUE_TARGET):
-                try:
-                    blocks.get_nowait()
-                except queue.Empty:
-                    break
-
-        needed = frames if rate == TAP_RATE else int(round(frames * TAP_RATE / rate))
-        needed = max(1, needed)
-        parts: list[np.ndarray] = []
-        have = 0
-        if self._tap_carry.shape[0]:
-            parts.append(self._tap_carry)
-            have = int(self._tap_carry.shape[0])
-            self._tap_carry = _empty_block()
-        while have < needed:
-            try:
-                block = blocks.get_nowait()
-            except queue.Empty:
-                break
-            parts.append(block)
-            have += int(block.shape[0])
-
-        if not parts:
-            return self._hold_tap(frames)
-
-        data = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
-        if data.shape[0] < needed:
-            self._partial += 1
-            pad = np.zeros((needed - data.shape[0], 2), dtype=np.float32)
-            data = np.vstack((data, pad))
-        head = data[:needed]
-        rest = data[needed:]
-        if rest.size:
-            self._tap_carry = np.asarray(rest, dtype=np.float32)
-        else:
-            self._tap_carry = _empty_block()
-
-        if rate != TAP_RATE:
-            from scipy import signal
-
-            head = signal.resample_poly(head, rate, TAP_RATE, axis=0)
-            if head.shape[0] < frames:
-                pad = np.zeros((frames - head.shape[0], 2), dtype=head.dtype)
-                head = np.vstack((head, pad))
-            elif head.shape[0] > frames:
-                head = head[:frames]
-
-        result = np.asarray(head, dtype=np.float64)
-        result = np.nan_to_num(result, nan=0.0, posinf=0.0, neginf=0.0)
-        self._tap_last = result.copy()
-        self._tap_hold = 0
-        return result
-
-    def _hold_tap(self, frames: int) -> np.ndarray:
-        """Bridge a starved tap instead of dropping a hole into the song.
-
-        A zero-filled gap is heard as a click; repeating the last block with a
-        fast fade is not. Long stalls still decay to silence by design.
-        """
-        last = self._tap_last
-        if last is None or last.shape[0] == 0:
-            return np.zeros((frames, 2), dtype=np.float64)
-        self._tap_hold += 1
-        self._starved += 1
-        if self._tap_hold > TAP_HOLD_BLOCKS:
-            return np.zeros((frames, 2), dtype=np.float64)
-        reps = max(1, int(np.ceil(frames / float(last.shape[0]))))
-        tiled = np.tile(last, (reps, 1))[:frames]
-        return tiled * (TAP_HOLD_DECAY ** self._tap_hold)
-
-    def _mic_loop(self, recorder, chunk: int) -> None:
-        """Capture the microphone off the render thread.
-
-        ``record`` blocks for a whole block; running it inside the mix loop
-        halves the achievable block rate and makes the music stutter.
+        Constructing ``ProcessAudioCapture`` takes roughly 0.7 s on Windows.
+        Doing that on the worker thread drains the cable buffer and freezes
+        microphone passthrough, so a dedicated supervisor creates, rotates and
+        closes the tap while the render loop keeps mixing.
         """
         _boost_current_thread()
-        while not self._mic_stop.is_set():
+        current_tap = None
+        current_token = 0
+        try:
+            while True:
+                with self._tap_cond:
+                    while (
+                        not self._tap_stop_flag
+                        and self._tap_want_token == current_token
+                    ):
+                        self._tap_cond.wait(0.25)
+                    if self._tap_stop_flag:
+                        break
+                    want_token = self._tap_want_token
+                    want_pid = self._tap_want_pid
+
+                if current_tap is not None:
+                    try:
+                        current_tap.close()
+                    except Exception:
+                        pass
+                    current_tap = None
+                current_token = want_token
+                if want_pid <= 0 or ProcessAudioCapture is None:
+                    continue
+
+                blocks: queue.Queue[np.ndarray] = queue.Queue(maxsize=CAP_QUEUE_MAX)
+                channel_count = {"value": 2}
+
+                def on_data(
+                    pcm: bytes,
+                    _frames: int,
+                    _blocks: queue.Queue[np.ndarray] = blocks,
+                    _channels: dict[str, int] = channel_count,
+                ) -> None:
+                    try:
+                        samples = np.frombuffer(pcm, dtype=np.float32)
+                        channels = _channels["value"]
+                        if samples.size < channels:
+                            return
+                        usable = samples[: samples.size - (samples.size % channels)]
+                        block = np.array(
+                            usable.reshape(-1, channels), dtype=np.float32, copy=True
+                        )
+                        if channels == 1:
+                            block = np.repeat(block, 2, axis=1)
+                        elif channels > 2:
+                            block = block[:, :2]
+                        np.nan_to_num(block, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                    except Exception:
+                        return
+                    self._enqueue(_blocks, block)
+
+                tap = None
+                try:
+                    tap = ProcessAudioCapture(want_pid, on_data=on_data)
+                    try:
+                        channel_count["value"] = max(
+                            1, int(tap.format.get("channels", 2) or 2)
+                        )
+                    except Exception:
+                        channel_count["value"] = 2
+                    backend = getattr(tap, "_backend", None)
+                    native = getattr(backend, "_native", None)
+                    if native is not None:
+                        is_specific = getattr(native, "is_process_specific", None)
+                        if callable(is_specific) and not is_specific():
+                            detail = ""
+                            get_error = getattr(native, "get_last_error", None)
+                            if callable(get_error):
+                                try:
+                                    detail = str(get_error() or "")
+                                except Exception:
+                                    detail = ""
+                            raise RuntimeError(
+                                detail
+                                or "process loopback unavailable; system fallback refused"
+                            )
+                    tap.start()
+                except Exception as exc:
+                    if tap is not None:
+                        try:
+                            tap.close()
+                        except Exception:
+                            pass
+                    with self._tap_cond:
+                        still_current = (
+                            not self._tap_stop_flag
+                            and self._tap_want_token == want_token
+                        )
+                        if still_current:
+                            self._tap_events.append(
+                                ("failed", want_token, want_pid, str(exc))
+                            )
+                            self._tap_cond.notify_all()
+                    continue
+
+                with self._tap_cond:
+                    still_current = (
+                        not self._tap_stop_flag
+                        and self._tap_want_token == want_token
+                    )
+                    if still_current:
+                        self._tap_events.append(
+                            ("started", want_token, want_pid, blocks)
+                        )
+                        self._tap_cond.notify_all()
+                if still_current:
+                    current_tap = tap
+                else:
+                    try:
+                        tap.close()
+                    except Exception:
+                        pass
+        finally:
+            if current_tap is not None:
+                try:
+                    current_tap.close()
+                except Exception:
+                    pass
+
+    def _reset_tap_supervisor(self) -> None:
+        with self._tap_cond:
+            self._tap_want_token = 0
+            self._tap_want_pid = 0
+            self._tap_stop_flag = False
+            self._tap_events.clear()
+        self._tap_requested_pid = 0
+        self._tap_token = 0
+        self._tap_active = False
+        self._tap_supervisor = threading.Thread(
+            target=self._tap_supervisor_loop, name="BeatLinkTap", daemon=True
+        )
+        self._tap_supervisor.start()
+
+    def _shutdown_tap_supervisor(self) -> None:
+        with self._tap_cond:
+            self._tap_stop_flag = True
+            self._tap_want_pid = 0
+            self._tap_cond.notify_all()
+        thread = self._tap_supervisor
+        self._tap_supervisor = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=STOP_TIMEOUT_S)
+        with self._tap_cond:
+            self._tap_events.clear()
+        self._tap_active = False
+
+    def _set_tap_desired(self, pid: int) -> int:
+        with self._tap_cond:
+            self._tap_want_token += 1
+            self._tap_want_pid = int(pid)
+            token = self._tap_want_token
+            self._tap_cond.notify_all()
+        return token
+
+    def _poll_tap_events(self) -> None:
+        """Apply supervisor results on the worker thread; worker thread only."""
+        with self._tap_cond:
+            events = self._tap_events
+            self._tap_events = []
+        for event in events:
+            kind = event[0]
+            token = event[1]
+            if token != self._tap_token:
+                # A stop, restart or shutdown was requested after this result.
+                continue
+            if kind == "started":
+                if self._music_on and event[2] == self._spotify_pid:
+                    self._arm_flow(event[3], TAP_RATE, active=True)
+                    self._tap_active = True
+                    self._error = ""
+                    self._error_detail = ""
+                else:
+                    # Music was switched off or Spotify restarted while the tap
+                    # was being constructed; release it instead of leaving an
+                    # orphaned capture stream that no render path reads.
+                    self._arm_flow(None, TAP_RATE, active=False)
+                    self._tap_requested_pid = 0
+                    self._tap_token = self._set_tap_desired(0)
+                    self._tap_active = False
+            elif kind == "failed":
+                pid = event[2]
+                detail = event[3]
+                if self._music_on:
+                    self._arm_flow(None, TAP_RATE, active=False)
+                    self._music_on = False
+                    self._error = "spotify_capture_failed"
+                    self._error_detail = f"PID {pid}: {detail}"
+                self._tap_active = False
+                self._tap_requested_pid = 0
+                self._tap_token = self._set_tap_desired(0)
+
+    def _system_loop(self, recorder, chunk: int) -> None:
+        """Desktop-loopback fallback capture thread."""
+        _boost_current_thread()
+        while not self._cap_stop.is_set():
             try:
                 block = recorder.record(chunk)
             except Exception as exc:
-                if not self._mic_stop.is_set():
-                    logging.warning("Microphone capture stopped: %s", exc)
+                if not self._cap_stop.is_set():
+                    logging.warning("Desktop capture stopped: %s", exc)
+                    self._error = "engine_failed"
+                    self._error_detail = f"Capture error: {exc}"
+                    self._music_on = False
                 return
-            buffer = self._mic_queue
-            if buffer is None:
-                return
+            data = _as_stereo(block, chunk).astype(np.float32)
+            buffer = self._cap_queue
+            if buffer is not None:
+                self._enqueue(buffer, data)
+
+    # -- music flow state -------------------------------------------------
+    def _arm_flow(
+        self,
+        queue_obj: queue.Queue[np.ndarray] | None,
+        native_rate: int,
+        active: bool,
+    ) -> None:
+        self._cap_queue = queue_obj
+        self._native_rate = int(native_rate) if native_rate else TAP_RATE
+        self._flow_active = bool(active)
+        self._waiting_music = bool(active)
+        self._music_flow = False
+        self._music_last = None
+        self._music_hold = 0
+        self._level = 0.0
+        self._buffer_ms = 0
+        self._buffer_min_ms = BUFFER_MIN_UNSET
+        if active:
+            self._ring = _FrameRing(int(self._native_rate * MUSIC_RING_S))
+            self._wait_started = time.perf_counter()
+        else:
+            self._ring = None
+
+    def _service_capture(self) -> None:
+        """Advance the capture/prefill state machine once per control tick."""
+        if CAPTURE_MODE == CAPTURE_SPOTIFY:
+            self._poll_tap_events()
+            if self._music_on:
+                if self._spotify_pid <= 0:
+                    if self._flow_active:
+                        self._arm_flow(None, TAP_RATE, active=False)
+                    if self._tap_requested_pid != 0:
+                        self._tap_requested_pid = 0
+                        self._tap_token = self._set_tap_desired(0)
+                    self._tap_active = False
+                    self._music_on = False
+                    self._error = "spotify_missing"
+                    self._error_detail = "Spotify.exe is not running"
+                    return
+                if self._tap_requested_pid != self._spotify_pid:
+                    if self._flow_active:
+                        self._arm_flow(None, TAP_RATE, active=False)
+                    self._tap_requested_pid = self._spotify_pid
+                    self._tap_token = self._set_tap_desired(self._spotify_pid)
+                    self._tap_active = False
+            elif self._flow_active and self._level < 0.01:
+                self._arm_flow(None, TAP_RATE, active=False)
+                self._tap_requested_pid = 0
+                self._tap_token = self._set_tap_desired(0)
+                self._tap_active = False
+        else:
+            # System fallback: the capture thread runs for the engine lifetime.
+            # A fresh queue on every arm discards whatever accumulated while off.
+            if self._music_on:
+                if not self._flow_active:
+                    fresh: queue.Queue[np.ndarray] = queue.Queue(maxsize=CAP_QUEUE_MAX)
+                    self._arm_flow(fresh, self._out_rate, active=True)
+            elif self._flow_active and self._level < 0.01:
+                self._arm_flow(self._cap_queue, self._out_rate, active=False)
+
+        self._drain_capture()
+        self._check_prefill()
+
+    def _drain_capture(self) -> None:
+        buffer = self._cap_queue
+        ring = self._ring
+        if buffer is None or ring is None or not self._flow_active:
+            return
+        for _ in range(128):
             try:
-                buffer.put_nowait(np.asarray(block))
-            except queue.Full:
-                try:
-                    buffer.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    buffer.put_nowait(np.asarray(block))
-                except queue.Full:
-                    pass
+                block = buffer.get_nowait()
+            except queue.Empty:
+                break
+            ring.push(block)
+
+    def _check_prefill(self) -> None:
+        if not self._flow_active or not self._waiting_music or self._ring is None:
+            return
+        level = self._ring.level
+        prefill = self._native_rate * MUSIC_PREFILL_S
+        elapsed = time.perf_counter() - self._wait_started
+        if level >= prefill or (level > 0 and elapsed >= PREFILL_TIMEOUT_S):
+            self._waiting_music = False
+            self._music_flow = True
+
+    # -- mixing -----------------------------------------------------------
+    def _hold_music(self, frames: int) -> np.ndarray:
+        """Bridge a capture stall instead of dropping a hole into the song."""
+        last = self._music_last
+        if last is None or last.shape[0] == 0:
+            return np.zeros((frames, 2), dtype=np.float32)
+        self._music_hold += 1
+        if self._music_hold > HOLD_CHUNKS:
+            return np.zeros((frames, 2), dtype=np.float32)
+        reps = max(1, int(math.ceil(frames / float(last.shape[0]))))
+        tiled = np.tile(last, (reps, 1))[:frames]
+        return (tiled * (HOLD_DECAY ** self._music_hold)).astype(np.float32)
+
+    def _read_music(self, frames: int, base_ratio: float) -> np.ndarray:
+        ring = self._ring
+        if ring is None:
+            return np.zeros((frames, 2), dtype=np.float32)
+        level = ring.level
+        target = self._native_rate * MUSIC_TARGET_S
+        band = max(1.0, self._native_rate * MUSIC_BAND_S)
+        error = (level - target) / band
+        trim = max(-MUSIC_TRIM, min(MUSIC_TRIM, error * MUSIC_TRIM))
+        ratio = base_ratio * (1.0 + trim)
+
+        millis = int(level * 1000.0 / max(1, self._native_rate))
+        self._buffer_ms = millis
+        if millis < self._buffer_min_ms:
+            self._buffer_min_ms = millis
+
+        data = ring.read(frames, ratio)
+        if data is None:
+            self._starved += 1
+            return self._hold_music(frames)
+        self._music_last = np.array(data, dtype=np.float32, copy=True)
+        self._music_hold = 0
+        return data
 
     def _pop_mic(self, chunk: int) -> np.ndarray | None:
         buffer = self._mic_queue
@@ -847,6 +965,67 @@ class AudioEngine:
             return None
         return np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
 
+    def _render_chunk(self, frames: int, rate: int) -> np.ndarray:
+        music = np.zeros((frames, 2), dtype=np.float32)
+        music_peak = 0.0
+        if self._music_flow and self._ring is not None:
+            base_ratio = (
+                self._native_rate / float(rate) if self._native_rate else 1.0
+            )
+            music = self._read_music(frames, base_ratio)
+            if music.size:
+                music_peak = float(np.max(np.abs(music)))
+
+        target = 1.0 if (self._music_on and self._music_flow) else 0.0
+        self._level += (target - self._level) * FADE_PER_CHUNK
+        if abs(target - self._level) <= SNAP_EPS:
+            self._level = target
+
+        mic_peak = 0.0
+        mic_block = None
+        mic_raw = self._pop_mic(frames)
+        if mic_raw is not None and mic_raw.size:
+            mic_peak = float(np.max(np.abs(mic_raw)))
+            mic_block = _as_stereo(mic_raw, frames)
+        self._track_mic_health(mic_block is not None, mic_peak)
+
+        mixed = music.astype(np.float64) * (self._level * self._music_gain)
+        if self._mic_passthrough and mic_block is not None:
+            mixed = mixed + mic_block * (self._mic_gain * MIC_TRIM)
+        mixed = _soft_limit(mixed)
+        self._peak_music = music_peak
+        self._peak_mic = mic_peak
+        return mixed.astype(np.float32)
+
+    # -- worker -----------------------------------------------------------
+    def _open_streams(self, stack: ExitStack, loopback, mic, cable, rate: int):
+        recorder = None
+        if loopback is not None:
+            recorder = stack.enter_context(loopback.recorder(samplerate=rate, channels=2))
+        mic_recorder = None
+        if mic is not None:
+            mic_recorder = stack.enter_context(mic.recorder(samplerate=rate, channels=1))
+        device_frames = max(1, rate * DEVICE_BUFFER_MS // 1000)
+        player = stack.enter_context(
+            cable.player(samplerate=rate, channels=2, blocksize=device_frames)
+        )
+        return recorder, mic_recorder, player
+
+    def _mic_loop(self, recorder, chunk: int) -> None:
+        """Capture the microphone off the render thread."""
+        _boost_current_thread()
+        while not self._mic_stop.is_set():
+            try:
+                block = recorder.record(chunk)
+            except Exception as exc:
+                if not self._mic_stop.is_set():
+                    logging.warning("Microphone capture stopped: %s", exc)
+                return
+            buffer = self._mic_queue
+            if buffer is None:
+                return
+            self._enqueue(buffer, np.array(block, dtype=np.float32, copy=True))
+
     def _run(self) -> None:
         _boost_current_thread()
         params = self._params
@@ -854,6 +1033,8 @@ class AudioEngine:
         if cable is None:
             self._fail("cable_missing", "VB-Cable render endpoint not found")
             return
+
+        self._cable_volume_ok = set_cable_endpoint_volume()
 
         mic = find_microphone(params.mic) if params.mic else None
         loopback = None
@@ -889,14 +1070,20 @@ class AudioEngine:
 
         stack, recorder, mic_recorder, player, rate = opened
         chunk = max(1, rate * CHUNK_MS // 1000)
-        chunk_seconds = chunk / float(rate)
         self._rate = rate
-        self._duck = VoiceDuck(rate, self._duck_settings)
-        self._peer_duck = VoiceDuck(rate, self._peer_settings())
+        self._out_rate = rate
         self._running = True
         self._error = ""
         self._error_detail = ""
-        deadline = time.perf_counter()
+        self._level = 0.0
+        self._pending_out = _empty_block()
+        self._ring = None
+        self._flow_active = False
+        self._waiting_music = False
+        self._music_flow = False
+        self._cap_queue = None
+        self._native_rate = TAP_RATE if CAPTURE_MODE == CAPTURE_SPOTIFY else rate
+
         _begin_timer()
         self._mic_queue = (
             queue.Queue(maxsize=MIC_QUEUE_MAX) if mic_recorder is not None else None
@@ -911,109 +1098,99 @@ class AudioEngine:
             )
             self._mic_thread.start()
 
+        if CAPTURE_MODE == CAPTURE_SYSTEM and recorder is not None:
+            self._cap_queue = queue.Queue(maxsize=CAP_QUEUE_MAX)
+            self._cap_stop.clear()
+            self._system_recorder = recorder
+            self._cap_thread = threading.Thread(
+                target=self._system_loop,
+                args=(recorder, chunk),
+                name="BeatLinkCapture",
+                daemon=True,
+            )
+            self._cap_thread.start()
+
+        capacity = int(player.buffersize)
+        low_water = int(capacity * DEVICE_LOW_RATIO)
+        target_water = int(capacity * DEVICE_TARGET_RATIO)
+        self._device_min_ms = capacity * 1000 // rate
+        self._run_started = time.perf_counter()
+
+        # Prime the device with silence so playback starts with a full cushion
+        # before the first real mix chunk arrives.
+        prime = np.zeros((chunk, 2), dtype=np.float32)
+        padding = int(player.currentpadding)
+        guard = 0
+        while padding < target_water and guard < MAX_FILL_CHUNKS:
+            room = capacity - padding
+            take = min(chunk, room)
+            if take <= 0:
+                break
+            _write_exact(player, prime[:take])
+            padding += take
+            guard += 1
+
+        if CAPTURE_MODE == CAPTURE_SPOTIFY:
+            self._reset_tap_supervisor()
+
+        prev_padding = padding
         try:
             while not self._stop.is_set():
-                if CAPTURE_MODE == CAPTURE_SPOTIFY:
-                    self._sync_tap()
-                    self._sync_peer()
+                self._service_capture()
+                padding = int(player.currentpadding)
+                self._device_ms = padding * 1000 // rate
+                if self._device_ms < self._device_min_ms:
+                    self._device_min_ms = self._device_ms
+                if padding <= 0 and prev_padding > 0:
+                    self._xruns += 1
+                    logging.warning(
+                        "Cable buffer underrun: padding 0 after %d frames, %.2f s into the run",
+                        prev_padding,
+                        time.perf_counter() - self._run_started,
+                    )
+                prev_padding = padding
 
-                music_peak = 0.0
-                if CAPTURE_MODE == CAPTURE_SPOTIFY:
-                    if self._music_on:
-                        block = self._read_tap(chunk, rate)
-                        music_peak = float(np.max(np.abs(block))) if block.size else 0.0
+                filled = 0
+                while padding < target_water and filled < MAX_FILL_CHUNKS:
+                    if self._pending_out.shape[0]:
+                        block = self._pending_out
                     else:
-                        block = np.zeros((chunk, 2), dtype=np.float64)
-                else:
-                    block = _as_stereo(recorder.record(chunk), chunk)
-                    music_peak = float(np.max(np.abs(block)))
+                        block = self._render_chunk(chunk, rate)
+                        if block.shape[0] < chunk:
+                            pad = np.zeros((chunk - block.shape[0], 2), dtype=np.float32)
+                            block = np.vstack((block, pad))
+                    room = capacity - padding
+                    if room <= 0:
+                        break
+                    take = min(int(block.shape[0]), room)
+                    _write_exact(player, block[:take])
+                    padding += take
+                    filled += 1
+                    if take < block.shape[0]:
+                        self._pending_out = np.array(block[take:], dtype=np.float32)
+                    else:
+                        self._pending_out = _empty_block()
 
-                target = 1.0 if self._music_on else 0.0
-                self._level += (target - self._level) * FADE_PER_CHUNK
-
-                mic_peak = 0.0
-                mic_block = None
-                if mic_recorder is not None:
-                    mic_raw = self._pop_mic(chunk)
-                    if mic_raw is not None:
-                        mic_raw = np.asarray(mic_raw, dtype=np.float64)
-                        mic_raw = np.nan_to_num(
-                            mic_raw, nan=0.0, posinf=0.0, neginf=0.0
-                        )
-                        if mic_raw.size:
-                            mic_peak = float(np.max(np.abs(mic_raw)))
-                        mic_block = _as_stereo(mic_raw, chunk)
-
-                if (
-                    self._duck is not None
-                    and self._duck_settings.enabled
-                    and self._mic_passthrough
-                    and mic_block is not None
-                ):
-                    block = self._duck.process(block, mic_block)
-                elif self._duck is not None:
-                    block = self._duck.process(block, None)
-
-                if (
-                    self._peer_duck is not None
-                    and self._duck_settings.enabled
-                    and self._peer_enabled
-                    and self._peer_tap is not None
-                ):
-                    peer = self._read_peer()
-                    if peer is None:
-                        peer = np.zeros(1, dtype=np.float64)
-                    block = self._peer_duck.process(block, peer)
-                elif self._peer_duck is not None:
-                    block = self._peer_duck.process(block, None)
-
-                self._track_mic_health(mic_block is not None, mic_peak)
-
-                mixed = block * (self._level * self._music_gain)
-                if (
-                    CAPTURE_MODE == CAPTURE_SPOTIFY
-                    and not self._music_on
-                    and self._tap is not None
-                    and self._level < 0.01
-                ):
-                    self._stop_tap()
-
-                if mic_block is not None and self._mic_passthrough:
-                    mixed = mixed + mic_block * (self._mic_gain * MIC_TRIM)
-
-                np.clip(mixed, -1.0, 1.0, out=mixed)
-                player.play(mixed)
-                self._peak_music = music_peak
-                self._peak_mic = mic_peak
-
-                deadline += chunk_seconds
-                remaining = deadline - time.perf_counter()
-                if remaining > SLEEP_SLACK_S:
-                    time.sleep(remaining - SLEEP_SLACK_S)
-                    while time.perf_counter() < deadline:
-                        pass
-                elif remaining > 0.0:
-                    while time.perf_counter() < deadline:
-                        pass
-                else:
-                    if remaining < -chunk_seconds:
-                        self._xruns += 1
-                        deadline = time.perf_counter()
+                # The inner loop filled back to the target (or the device is
+                # full); wait briefly so the device drains before the next poll.
+                time.sleep(CONTROL_TICK_S)
         except Exception as exc:
             self._fail("engine_failed", f"Stream error: {exc}")
         finally:
-            self._stop_tap()
-            self._stop_peer_tap()
+            self._shutdown_tap_supervisor()
+            self._cap_stop.set()
+            cap_thread = self._cap_thread
+            self._cap_thread = None
+            if cap_thread is not None and cap_thread.is_alive():
+                cap_thread.join(timeout=STOP_TIMEOUT_S)
+            self._system_recorder = None
+            self._cap_queue = None
             self._mic_stop.set()
             mic_thread = self._mic_thread
             self._mic_thread = None
             if mic_thread is not None and mic_thread.is_alive():
                 mic_thread.join(timeout=STOP_TIMEOUT_S)
             self._mic_queue = None
-            if self._duck is not None:
-                self._duck.reset()
-            if self._peer_duck is not None:
-                self._peer_duck.reset()
             try:
                 stack.close()
             except Exception:
@@ -1023,4 +1200,5 @@ class AudioEngine:
             self._peak_mic = 0.0
             self._mic_quiet_since = None
             self._mic_dead = False
+            self._ring = None
             _end_timer()

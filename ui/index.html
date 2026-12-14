@@ -141,57 +141,21 @@
       <div class="panel-head"><h2>Audio levels</h2><span class="mix-tag">MIX</span></div>
       <div class="gain-grid">
         <div class="slider-row">
-          <div class="slider-label"><span>Music</span><b id="music-val">90%</b></div>
-          <input type="range" id="rng-music" min="0" max="100" step="1" value="90" aria-label="Music level">
+          <div class="slider-label"><span>Music</span><b id="music-val">100%</b></div>
+          <input type="range" id="rng-music" min="0" max="200" step="1" value="100" aria-label="Music level">
         </div>
         <div class="slider-row">
           <div class="slider-label"><span>Mic</span><b id="mic-val">80%</b></div>
-          <input type="range" id="rng-mic" min="0" max="100" step="1" value="80" aria-label="Microphone level">
+          <input type="range" id="rng-mic" min="0" max="200" step="1" value="80" aria-label="Microphone level">
         </div>
       </div>
+      <p class="mix-note">0–200%. Above 100% is boosted and softly limited so the cable never clips.</p>
       <div class="switch-row inline">
         <div class="switch-copy">
           <strong>Mic passthrough</strong>
           <span>Let friends hear me too</span>
         </div>
         <button class="switch" id="sw-mic" type="button" role="switch" aria-checked="true" aria-label="Mic passthrough"><i></i></button>
-      </div>
-
-      <div class="duck-card" id="duck-card">
-        <div class="duck-head">
-          <div class="switch-copy">
-            <strong>Duck music when speaking</strong>
-            <span>Lowers under your voice and your friends', then recovers</span>
-          </div>
-          <button class="switch" id="sw-duck" type="button" role="switch" aria-checked="true" aria-label="Duck music when speaking"><i></i></button>
-        </div>
-        <div class="duck-live">
-          <span class="duck-dot" aria-hidden="true"></span>
-          <span class="duck-state" id="duck-state">Music at full level</span>
-          <b class="duck-gain" id="duck-gain" dir="ltr">0.0 dB</b>
-        </div>
-        <div class="duck-meter" aria-hidden="true"><i id="duck-bar"></i></div>
-        <div class="duck-peer">
-          <div class="switch-copy">
-            <strong>Duck under friends' voices</strong>
-            <span>Discord audio lowers the song a little</span>
-          </div>
-          <button class="switch" id="sw-duck-friends" type="button" role="switch" aria-checked="true" aria-label="Duck music under friends' voices"><i></i></button>
-        </div>
-        <div class="slider-row">
-          <div class="slider-label"><span>Duck depth</span><b id="duck-depth-val" dir="ltr">10 dB</b></div>
-          <input type="range" id="rng-duck-depth" min="0" max="100" step="1" value="80" aria-label="Duck depth">
-        </div>
-        <div class="duck-grid">
-          <div class="slider-row">
-            <div class="slider-label"><span>Mic sensitivity</span><b id="duck-sens-val">60%</b></div>
-            <input type="range" id="rng-duck-sens" min="0" max="100" step="1" value="60" aria-label="Microphone sensitivity">
-          </div>
-          <div class="slider-row">
-            <div class="slider-label"><span>Return speed</span><b id="duck-rel-val">40%</b></div>
-            <input type="range" id="rng-duck-rel" min="0" max="100" step="1" value="40" aria-label="Music return speed">
-          </div>
-        </div>
       </div>
     </section>
 

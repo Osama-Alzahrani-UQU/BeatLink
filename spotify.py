@@ -170,27 +170,6 @@ def _process_map(names: frozenset[str]) -> dict[int, int]:
         kernel32.CloseHandle(snapshot)
 
 
-def find_process_root(names: tuple[str, ...]) -> int:
-    """Root PID of the first matching process tree, or 0 when none is running.
-
-    Discord renders call audio inside a child ``--type=utility
-    --utility-sub-type=audio.mojom.AudioService`` process, but ProcTap's
-    process loopback includes the whole tree of the PID it is given, so the
-    root works and survives renderer restarts.
-    """
-    processes = _process_map(frozenset(name.lower() for name in names))
-    if not processes:
-        return 0
-    roots = [pid for pid, parent in processes.items() if parent not in processes]
-    return min(roots) if roots else min(processes)
-
-
-def find_discord_pid() -> int:
-    return find_process_root(
-        ("discord.exe", "discordptb.exe", "discordcanary.exe")
-    )
-
-
 def _spotify_processes() -> dict[int, int]:
     return _process_map(frozenset({"spotify.exe"}))
 
