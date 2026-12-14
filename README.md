@@ -42,7 +42,7 @@ If `proc-tap` cannot be imported, BeatLink falls back to desktop loopback throug
 - **Isolated Spotify capture** — process loopback, not desktop loopback. No Discord echo and no game audio in the cable.
 - **Microphone passthrough** — add your voice to the same cable, with an independent level.
 - **Smart ducking under your voice** — the song drops while you speak and returns smoothly. Depth 0–12 dB, 350 ms hold, 120 Hz detector high-pass, automatic room-noise floor.
-- **Smart ducking under friends' voices** — an independent Discord sidechain lowers the song by about 40% of the configured depth while friends speak or share their screen.
+- **Smart ducking under friends' voices** — an independent Discord sidechain lowers the song by about half of the configured depth while friends speak or share their screen.
 - **Device pickers** — choose any output and microphone, or leave both on `Automatic (System)`.
 - **Cable detection** — reports whether VB-Cable is installed and offers a setup guide.
 - **Always on top** — pin the compact frameless window over the game or Discord.
@@ -119,7 +119,7 @@ Do not select your physical microphone as the Discord input. Discord must listen
 | Duck depth | 10 dB displayed (9.6 dB actual) | 0–12 dB | Maximum attenuation; the song stays audible |
 | Mic sensitivity | 60% | 0–100% | Higher detects quieter speech |
 | Return speed | 40% (0.63 s) | 0.22–0.90 s | Higher brings the music back faster |
-| Duck under friends' voices | on | on/off | Discord sidechain, about 40% of the configured depth |
+| Duck under friends' voices | on | on/off | Discord sidechain, about half of the configured depth (max 6 dB) |
 
 The self sidechain needs **Mic passthrough** on, because it uses the same microphone signal. Friends ducking works on its own while the music is live.
 
