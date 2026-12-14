@@ -1,0 +1,19 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Local virtual environment
+.venv/
+venv/
+
+# Local runtime state (contains machine-specific device names and PIDs)
+config.json
+beatlink.log
+*.log
+
+# Editors and OS files
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

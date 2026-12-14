@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BeatLink</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="booting">
+  <div class="aurora" aria-hidden="true">
+    <span class="blob b1"></span>
+    <span class="blob b2"></span>
+    <span class="blob b3"></span>
+  </div>
+  <div class="grain" aria-hidden="true"></div>
+
+  <div class="splash" id="splash">
+    <div class="splash-mark">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <path d="M3 14v2M7 10v8M11 6v12M15 9v9M19 12v5"/>
+      </svg>
+    </div>
+    <div class="splash-name">BEATLINK</div>
+    <div class="splash-bar"><i></i></div>
+  </div>
+
+  <header class="titlebar">
+    <div class="titlebar-drag pywebview-drag-region">
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M3 14v2M7 10v8M11 6v12M15 9v9M19 12v5"/>
+        </svg>
+      </div>
+      <div class="brand-copy">
+        <strong>BeatLink</strong>
+        <span>Share your song in the call</span>
+      </div>
+    </div>
+    <div class="win-controls">
+      <button class="win-btn" id="btn-pin" type="button" title="Keep on top" aria-label="Keep on top">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 4h6l-1 6 3 2v2H7v-2l3-2-1-6z"/><path d="M12 14v6"/>
+        </svg>
+      </button>
+      <button class="win-btn" id="btn-min" type="button" title="Minimize" aria-label="Minimize">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 12h12"/></svg>
+      </button>
+      <button class="win-btn danger" id="btn-close" type="button" title="Close" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 7l10 10M17 7L7 17"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="stage">
+    <section class="now reveal" style="--d:.04s">
+      <div class="chip off" id="chip"><span class="chip-dot"></span><span id="chip-text">Starting</span></div>
+      <div class="now-track">
+        <svg class="sp-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.2"/>
+          <path d="M7.6 9.7c3.1-1 6.2-.6 8.7.9"/>
+          <path d="M8.1 12.5c2.5-.8 5-.5 7 .8"/>
+          <path d="M8.7 15.1c1.9-.6 3.8-.4 5.4.6"/>
+        </svg>
+        <div class="now-copy">
+          <span class="now-title" id="track-title">Nothing playing right now</span>
+          <span class="now-sub" id="track-sub">Play a song in Spotify</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="orb-zone reveal" style="--d:.1s">
+      <div class="orb-wrap">
+        <span class="orb-halo" aria-hidden="true"></span>
+        <span class="orb-rings" aria-hidden="true"><i></i><i></i><i></i></span>
+        <button class="orb" id="orb" type="button" aria-pressed="false" aria-label="Start or stop song sharing">
+          <span class="orb-ring" aria-hidden="true"></span>
+          <span class="orb-ripples" id="ripples" aria-hidden="true"></span>
+          <span class="orb-core">
+            <svg class="orb-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M12 3v8"/><path d="M6.4 6.9a8 8 0 1 0 11.2 0"/>
+            </svg>
+            <span class="orb-label" id="orb-label">Start sharing</span>
+            <span class="orb-caption" id="orb-caption">STANDBY</span>
+          </span>
+        </button>
+      </div>
+      <div class="eq" aria-hidden="true">
+        <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+      </div>
+      <div class="levels">
+        <div class="level">
+          <span class="level-name">Music</span>
+          <div class="level-track"><i id="meter-music"></i></div>
+        </div>
+        <div class="level" id="level-mic">
+          <span class="level-name" id="mic-name">Mic</span>
+          <div class="level-track mic"><i id="meter-mic"></i></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel reveal" style="--d:.17s">
+      <div class="panel-head">
+        <h2>Devices</h2>
+        <button class="ghost-btn" id="btn-refresh" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 11a8 8 0 1 0-2.3 6.7"/><path d="M20 5v6h-6"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+      <div class="capture-note" id="capture-note">
+        <b>Isolated capture</b>
+        <span>Shares Spotify audio only — no Discord voice or other apps.</span>
+      </div>
+      <label class="field" id="field-output">
+        <span class="field-label">Output device to capture</span>
+        <div class="select-wrap">
+          <select id="sel-output"></select>
+          <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+        </div>
+      </label>
+      <label class="field">
+        <span class="field-label">Microphone</span>
+        <div class="select-wrap">
+          <select id="sel-mic"></select>
+          <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+        </div>
+      </label>
+      <div class="cable-row warn" id="cable-row">
+        <span class="cable-dot" aria-hidden="true"></span>
+        <div class="cable-copy">
+          <strong id="cable-title">VB-Cable</strong>
+          <span id="cable-sub">Checking…</span>
+        </div>
+        <button class="ghost-btn" id="btn-cable-help" type="button">Setup</button>
+      </div>
+    </section>
+
+    <section class="panel reveal" style="--d:.24s">
+      <div class="panel-head"><h2>Audio levels</h2><span class="mix-tag">MIX</span></div>
+      <div class="gain-grid">
+        <div class="slider-row">
+          <div class="slider-label"><span>Music</span><b id="music-val">90%</b></div>
+          <input type="range" id="rng-music" min="0" max="100" step="1" value="90" aria-label="Music level">
+        </div>
+        <div class="slider-row">
+          <div class="slider-label"><span>Mic</span><b id="mic-val">80%</b></div>
+          <input type="range" id="rng-mic" min="0" max="100" step="1" value="80" aria-label="Microphone level">
+        </div>
+      </div>
+      <div class="switch-row inline">
+        <div class="switch-copy">
+          <strong>Mic passthrough</strong>
+          <span>Let friends hear me too</span>
+        </div>
+        <button class="switch" id="sw-mic" type="button" role="switch" aria-checked="true" aria-label="Mic passthrough"><i></i></button>
+      </div>
+
+      <div class="duck-card" id="duck-card">
+        <div class="duck-head">
+          <div class="switch-copy">
+            <strong>Duck music when speaking</strong>
+            <span>Lowers under your voice and your friends', then recovers</span>
+          </div>
+          <button class="switch" id="sw-duck" type="button" role="switch" aria-checked="true" aria-label="Duck music when speaking"><i></i></button>
+        </div>
+        <div class="duck-live">
+          <span class="duck-dot" aria-hidden="true"></span>
+          <span class="duck-state" id="duck-state">Music at full level</span>
+          <b class="duck-gain" id="duck-gain" dir="ltr">0.0 dB</b>
+        </div>
+        <div class="duck-meter" aria-hidden="true"><i id="duck-bar"></i></div>
+        <div class="duck-peer">
+          <div class="switch-copy">
+            <strong>Duck under friends' voices</strong>
+            <span>Discord audio lowers the song a little</span>
+          </div>
+          <button class="switch" id="sw-duck-friends" type="button" role="switch" aria-checked="true" aria-label="Duck music under friends' voices"><i></i></button>
+        </div>
+        <div class="slider-row">
+          <div class="slider-label"><span>Duck depth</span><b id="duck-depth-val" dir="ltr">10 dB</b></div>
+          <input type="range" id="rng-duck-depth" min="0" max="100" step="1" value="80" aria-label="Duck depth">
+        </div>
+        <div class="duck-grid">
+          <div class="slider-row">
+            <div class="slider-label"><span>Mic sensitivity</span><b id="duck-sens-val">60%</b></div>
+            <input type="range" id="rng-duck-sens" min="0" max="100" step="1" value="60" aria-label="Microphone sensitivity">
+          </div>
+          <div class="slider-row">
+            <div class="slider-label"><span>Return speed</span><b id="duck-rel-val">40%</b></div>
+            <input type="range" id="rng-duck-rel" min="0" max="100" step="1" value="40" aria-label="Music return speed">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="foot reveal" style="--d:.31s">
+      <button class="help-btn" id="btn-help" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5V5.5"/>
+        </svg>
+        Discord setup guide
+      </button>
+      <span class="foot-note" id="foot-route" dir="ltr">Spotify → BeatLink → Discord</span>
+    </footer>
+  </main>
+
+  <div class="modal" id="modal" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-head">
+        <div>
+          <span class="modal-kicker">SETUP</span>
+          <h3 id="modal-title">Set up VB-Cable</h3>
+        </div>
+        <button class="win-btn" id="btn-modal-close" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 7l10 10M17 7L7 17"/></svg>
+        </button>
+      </div>
+      <ol class="steps">
+        <li><b>Download the cable</b><span>vb-audio.com/Cable — Windows build, then extract.</span></li>
+        <li><b>Install as administrator</b><span>Run VBCABLE_Setup_x64.exe as administrator, reboot if asked.</span></li>
+        <li><b>Select Discord input</b><span>Discord → Voice &amp; Video → Input device: CABLE Output.</span></li>
+        <li><b>Disable processing</b><span>Turn off Krisp, echo cancellation, and automatic gain control.</span></li>
+        <li><b>Come back here</b><span>Press Refresh, then Start sharing.</span></li>
+      </ol>
+      <p class="modal-note" id="modal-capture-note">Do not change Spotify's output — BeatLink captures the Spotify app directly and keeps Discord audio out of the share.</p>
+      <p class="modal-note">If mic passthrough is on, use headphones so the mic does not pick up the song.</p>
+      <button class="primary-btn" id="btn-modal-done" type="button">Done, refresh devices</button>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

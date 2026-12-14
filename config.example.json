@@ -1,0 +1,13 @@
+{
+  "output": "",
+  "mic": "",
+  "music_gain": 0.9,
+  "mic_gain": 0.8,
+  "mic_passthrough": true,
+  "duck_enabled": true,
+  "duck_depth": 0.8,
+  "duck_threshold": 0.4,
+  "duck_release": 0.4,
+  "duck_friends": true,
+  "on_top": false
+}
