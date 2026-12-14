@@ -149,11 +149,15 @@ def _spotify_window_pid() -> int:
     return int(found["pid"])
 
 
-def _process_map(names: frozenset[str]) -> dict[int, int]:
-    """Map every PID whose exe name is in ``names`` to its parent PID."""
+def _process_map(names: frozenset[str]) -> dict[int, int] | None:
+    """Map every PID whose exe name is in ``names`` to its parent PID.
+
+    ``None`` means the snapshot itself failed, which is transient state, not
+    proof that Spotify exited. Callers keep their last known PID on ``None``.
+    """
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snapshot or snapshot == INVALID_HANDLE_VALUE:
-        return {}
+        return None
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
@@ -170,12 +174,16 @@ def _process_map(names: frozenset[str]) -> dict[int, int]:
         kernel32.CloseHandle(snapshot)
 
 
-def _spotify_processes() -> dict[int, int]:
+def _spotify_processes() -> dict[int, int] | None:
     return _process_map(frozenset({"spotify.exe"}))
 
 
-def find_spotify_pid() -> int:
-    """Root PID of the Spotify process tree, or 0 when Spotify is not running.
+def find_spotify_pid() -> int | None:
+    """Root PID of the Spotify process tree.
+
+    Returns 0 when Spotify is genuinely not running and ``None`` when the
+    process snapshot failed (transient). The 0/None split keeps a momentary
+    Toolhelp failure from closing the music gate.
 
     ProcTap captures exactly one PID, not its children. Spotify desktop
     1.3.13.2972 renders playback in the root process: a live probe measured
@@ -186,6 +194,8 @@ def find_spotify_pid() -> int:
     peak.
     """
     processes = _spotify_processes()
+    if processes is None:
+        return None
     if not processes:
         return 0
     window_pid = _spotify_window_pid()

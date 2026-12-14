@@ -16,6 +16,7 @@ DEFAULTS: dict[str, Any] = {
     "music_gain": 1.0,
     "mic_gain": 0.8,
     "mic_passthrough": True,
+    "duck_when_speaking": False,
     "on_top": False,
 }
 

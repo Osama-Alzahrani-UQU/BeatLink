@@ -22,7 +22,17 @@ Threading model:
   between the capture stream and the endpoint, so the ring stays near 350 ms
   and never needs a skip.
 
-The music gain is constant while ON AIR. There is no ducking and no sidechain.
+The tap is supervised and self-healing. A ProcTap stream can keep delivering
+zero blocks after its native loopback stream dies, so liveness is measured from
+non-zero audio, never from block count. A silent tap is replaced with a fresh
+one built before the old is closed (make-before-break), which keeps the ring and
+the render side running. Failed builds retry with backoff while the music gate
+stays open; only sustained Spotify absence closes the gate.
+
+The music gain is constant while ON AIR unless the optional
+``duck_when_speaking`` setting is enabled. That duck is driven only by the
+local microphone (never Discord peer audio) and lowers the music to
+``DUCK_DEPTH``, never to silence.
 """
 from __future__ import annotations
 
@@ -78,6 +88,22 @@ MAX_FILL_CHUNKS = 32        # per-wakeup cap; 32 x 20 ms covers the whole buffer
 MIC_QUEUE_MAX = 32          # 640 ms of 20 ms blocks; absorbs render bursts
 BUFFER_MIN_UNSET = 1 << 30
 
+# -- tap liveness and recovery -------------------------------------------
+TAP_SIGNAL_FLOOR = 1e-4     # block peak that proves the capture stream carries audio
+TAP_SILENT_UI_S = 1.2       # status reports the tap as silent after this
+TAP_STALL_MIN_S = 3.0       # zero capture this long rebuilds the tap
+TAP_STALL_MAX_S = 24.0      # cap for repeated rebuilds during a genuine pause
+TAP_RETRY_MIN_S = 0.5       # first retry delay after a failed build
+TAP_RETRY_MAX_S = 15.0      # cap for repeated build failures
+TAP_RETRY_GROWTH = 2.0
+SPOTIFY_GONE_S = 6.0        # PID 0 this long closes the gate (transients hold it)
+
+# -- optional local-mic duck ---------------------------------------------
+DUCK_DEPTH = 0.78           # music multiplier while the local mic speaks
+DUCK_THRESHOLD = 0.018       # mic RMS that counts as speech
+DUCK_ATTACK_S = 0.08
+DUCK_RELEASE_S = 0.35
+
 CAPTURE_SPOTIFY = "spotify"
 CAPTURE_SYSTEM = "system"
 CAPTURE_MODE = CAPTURE_SPOTIFY if ProcessAudioCapture is not None else CAPTURE_SYSTEM
@@ -96,6 +122,7 @@ class EngineParams:
     music_gain: float = 1.0
     mic_gain: float = 0.8
     mic_passthrough: bool = False
+    duck_when_speaking: bool = False
 
 
 def clamp_gain(value: float) -> float:
@@ -375,6 +402,8 @@ class AudioEngine:
         self._music_gain = 1.0
         self._mic_gain = 0.8
         self._mic_passthrough = False
+        self._duck_enabled = False
+        self._duck_level = 0.0
         self._level = 0.0
         self._peak_music = 0.0
         self._peak_mic = 0.0
@@ -404,6 +433,13 @@ class AudioEngine:
         self._tap_requested_pid = 0
         self._tap_token = 0
         self._tap_active = False
+        self._tap_last_audio_at = 0.0
+        self._tap_retrying = False
+        self._tap_rebuild_at = 0.0
+        self._tap_stall_backoff = TAP_STALL_MIN_S
+        self._tap_stall_announced = False
+        self._tap_silent = False
+        self._spotify_gone_since: float | None = None
         self._cap_queue: queue.Queue[np.ndarray] | None = None
         self._cap_stop = threading.Event()
         self._cap_thread: threading.Thread | None = None
@@ -461,6 +497,17 @@ class AudioEngine:
     def mic_passthrough(self, value: bool) -> None:
         self._mic_passthrough = bool(value)
 
+    @property
+    def duck_when_speaking(self) -> bool:
+        return self._duck_enabled
+
+    @duck_when_speaking.setter
+    def duck_when_speaking(self, value: bool) -> None:
+        enabled = bool(value)
+        if not enabled:
+            self._duck_level = 0.0
+        self._duck_enabled = enabled
+
     def set_spotify_pid(self, pid: int) -> None:
         try:
             value = int(pid)
@@ -484,6 +531,15 @@ class AudioEngine:
             self._music_gain = clamp_gain(params.music_gain)
             self._mic_gain = clamp_gain(params.mic_gain)
             self._mic_passthrough = bool(params.mic_passthrough)
+            self._duck_enabled = bool(params.duck_when_speaking)
+            self._duck_level = 0.0
+            self._tap_last_audio_at = 0.0
+            self._tap_retrying = False
+            self._tap_rebuild_at = 0.0
+            self._tap_stall_backoff = TAP_STALL_MIN_S
+            self._tap_stall_announced = False
+            self._tap_silent = False
+            self._spotify_gone_since = None
             if self._thread is not None and self._thread.is_alive():
                 return self.status()
             self._stop.clear()
@@ -522,6 +578,11 @@ class AudioEngine:
         if value and not self._music_on:
             self._error = ""
             self._error_detail = ""
+            self._tap_last_audio_at = time.perf_counter()
+            self._tap_rebuild_at = 0.0
+            self._tap_stall_backoff = TAP_STALL_MIN_S
+            self._tap_stall_announced = False
+            self._spotify_gone_since = None
         self._music_on = value
 
     def toggle_music(self) -> bool:
@@ -540,6 +601,11 @@ class AudioEngine:
             "source": CAPTURE_MODE,
             "spotify_pid": self._spotify_pid,
             "tap": self._tap_active,
+            "tap_silent": self._tap_silent,
+            "tap_retrying": self._tap_retrying,
+            "tap_silent_s": round(self._tap_silent_s(), 1),
+            "duck_when_speaking": self._duck_enabled,
+            "ducking": self._duck_enabled and self._duck_level > 0.5,
             "mic_dead": self._mic_dead,
             "mic_passthrough": self._mic_passthrough,
             "xruns": self._xruns,
@@ -562,6 +628,12 @@ class AudioEngine:
         self._peak_mic = 0.0
         self._mic_quiet_since = None
         self._mic_dead = False
+        self._tap_active = False
+        self._tap_retrying = False
+        self._tap_silent = False
+        self._tap_last_audio_at = 0.0
+        self._spotify_gone_since = None
+        self._duck_level = 0.0
 
     def _track_mic_health(self, has_mic: bool, peak: float) -> None:
         """Flag a selected microphone that streams digital silence.
@@ -614,33 +686,73 @@ class AudioEngine:
         Doing that on the worker thread drains the cable buffer and freezes
         microphone passthrough, so a dedicated supervisor creates, rotates and
         closes the tap while the render loop keeps mixing.
+
+        Rotation is make-before-break: the replacement is started and accepted
+        before the previous stream is closed, so a rebuild never leaves the
+        engine without a queue. A failed build keeps the previous tap and is
+        retried with exponential backoff; the music gate is never touched.
         """
         _boost_current_thread()
         current_tap = None
-        current_token = 0
+        current_blocks: queue.Queue[np.ndarray] | None = None
+        current_token = -1
+        current_pid = 0
+        retry_at = 0.0
+        retry_delay = TAP_RETRY_MIN_S
+        retry_key: tuple[int, int] | None = None
+
+        def close_current() -> None:
+            nonlocal current_tap, current_blocks
+            if current_tap is not None:
+                try:
+                    current_tap.close()
+                except Exception:
+                    pass
+            current_tap = None
+            current_blocks = None
+
         try:
             while True:
                 with self._tap_cond:
-                    while (
-                        not self._tap_stop_flag
-                        and self._tap_want_token == current_token
-                    ):
-                        self._tap_cond.wait(0.25)
                     if self._tap_stop_flag:
                         break
                     want_token = self._tap_want_token
                     want_pid = self._tap_want_pid
 
-                if current_tap is not None:
-                    try:
-                        current_tap.close()
-                    except Exception:
-                        pass
-                    current_tap = None
-                current_token = want_token
                 if want_pid <= 0 or ProcessAudioCapture is None:
+                    if current_tap is not None:
+                        close_current()
+                        current_token = -1
+                        current_pid = 0
+                        logging.info("Spotify tap closed")
+                    retry_at = 0.0
+                    retry_delay = TAP_RETRY_MIN_S
+                    retry_key = None
+                    with self._tap_cond:
+                        self._tap_cond.wait(0.2)
                     continue
 
+                need_build = (
+                    current_tap is None
+                    or want_token != current_token
+                    or want_pid != current_pid
+                )
+                if not need_build:
+                    with self._tap_cond:
+                        self._tap_cond.wait(0.25)
+                    continue
+
+                key = (want_token, want_pid)
+                if key != retry_key:
+                    retry_key = key
+                    retry_at = 0.0
+                now = time.perf_counter()
+                if now < retry_at:
+                    with self._tap_cond:
+                        self._tap_cond.wait(min(0.2, retry_at - now))
+                    continue
+
+                build_started = now
                 blocks: queue.Queue[np.ndarray] = queue.Queue(maxsize=CAP_QUEUE_MAX)
                 channel_count = {"value": 2}
 
@@ -700,14 +812,32 @@ class AudioEngine:
                             tap.close()
                         except Exception:
                             pass
+                    logging.warning(
+                        "Spotify tap build failed (pid=%d, %.2f s): %s",
+                        want_pid,
+                        time.perf_counter() - build_started,
+                        exc,
+                    )
+                    retry_at = time.perf_counter() + retry_delay
+                    retry_delay = min(
+                        TAP_RETRY_MAX_S,
+                        max(TAP_RETRY_MIN_S, retry_delay * TAP_RETRY_GROWTH),
+                    )
                     with self._tap_cond:
                         still_current = (
                             not self._tap_stop_flag
                             and self._tap_want_token == want_token
+                            and self._tap_want_pid == want_pid
                         )
                         if still_current:
                             self._tap_events.append(
-                                ("failed", want_token, want_pid, str(exc))
+                                (
+                                    "failed",
+                                    want_token,
+                                    want_pid,
+                                    str(exc),
+                                    current_tap is not None,
+                                )
                             )
                             self._tap_cond.notify_all()
                     continue
@@ -716,25 +846,47 @@ class AudioEngine:
                     still_current = (
                         not self._tap_stop_flag
                         and self._tap_want_token == want_token
+                        and self._tap_want_pid == want_pid
                     )
-                    if still_current:
-                        self._tap_events.append(
-                            ("started", want_token, want_pid, blocks)
-                        )
-                        self._tap_cond.notify_all()
-                if still_current:
-                    current_tap = tap
-                else:
+                if not still_current:
                     try:
                         tap.close()
                     except Exception:
                         pass
+                    continue
+
+                previous = current_tap
+                current_tap = tap
+                current_blocks = blocks
+                current_token = want_token
+                current_pid = want_pid
+                retry_at = 0.0
+                retry_delay = TAP_RETRY_MIN_S
+                if previous is not None:
+                    try:
+                        previous.close()
+                    except Exception:
+                        pass
+                with self._tap_cond:
+                    if not self._tap_stop_flag:
+                        self._tap_events.append(
+                            (
+                                "started",
+                                want_token,
+                                want_pid,
+                                blocks,
+                                previous is not None,
+                            )
+                        )
+                        self._tap_cond.notify_all()
+                logging.info(
+                    "Spotify tap %s pid=%d in %.2f s",
+                    "rebuilt" if previous is not None else "started",
+                    want_pid,
+                    time.perf_counter() - build_started,
+                )
         finally:
-            if current_tap is not None:
-                try:
-                    current_tap.close()
-                except Exception:
-                    pass
+            close_current()
 
     def _reset_tap_supervisor(self) -> None:
         with self._tap_cond:
@@ -745,6 +897,12 @@ class AudioEngine:
         self._tap_requested_pid = 0
         self._tap_token = 0
         self._tap_active = False
+        self._tap_retrying = False
+        self._tap_silent = False
+        self._tap_last_audio_at = 0.0
+        self._tap_rebuild_at = 0.0
+        self._tap_stall_backoff = TAP_STALL_MIN_S
+        self._tap_stall_announced = False
         self._tap_supervisor = threading.Thread(
             target=self._tap_supervisor_loop, name="BeatLinkTap", daemon=True
         )
@@ -762,6 +920,10 @@ class AudioEngine:
         with self._tap_cond:
             self._tap_events.clear()
         self._tap_active = False
+        self._tap_retrying = False
+        self._tap_silent = False
+        self._tap_stall_announced = False
+        self._tap_last_audio_at = 0.0
 
     def _set_tap_desired(self, pid: int) -> int:
         with self._tap_cond:
@@ -783,12 +945,10 @@ class AudioEngine:
                 # A stop, restart or shutdown was requested after this result.
                 continue
             if kind == "started":
-                if self._music_on and event[2] == self._spotify_pid:
-                    self._arm_flow(event[3], TAP_RATE, active=True)
-                    self._tap_active = True
-                    self._error = ""
-                    self._error_detail = ""
-                else:
+                pid = int(event[2])
+                blocks = event[3]
+                rebuilt = bool(event[4]) if len(event) > 4 else False
+                if not (self._music_on and pid == self._spotify_pid):
                     # Music was switched off or Spotify restarted while the tap
                     # was being constructed; release it instead of leaving an
                     # orphaned capture stream that no render path reads.
@@ -796,17 +956,44 @@ class AudioEngine:
                     self._tap_requested_pid = 0
                     self._tap_token = self._set_tap_desired(0)
                     self._tap_active = False
+                    self._tap_retrying = False
+                    continue
+                if self._flow_active:
+                    # Make-before-break rotation: keep the ring and the prefill
+                    # state, swap only the source queue.
+                    self._cap_queue = blocks
+                else:
+                    self._arm_flow(blocks, TAP_RATE, active=True)
+                self._tap_active = True
+                self._tap_retrying = False
+                if not rebuilt:
+                    self._tap_last_audio_at = time.perf_counter()
+                    self._tap_rebuild_at = 0.0
+                    self._tap_stall_backoff = TAP_STALL_MIN_S
+                    self._tap_stall_announced = False
+                if self._error in ("spotify_capture_failed", "spotify_missing"):
+                    self._error = ""
+                    self._error_detail = ""
             elif kind == "failed":
-                pid = event[2]
+                pid = int(event[2])
                 detail = event[3]
-                if self._music_on:
-                    self._arm_flow(None, TAP_RATE, active=False)
-                    self._music_on = False
-                    self._error = "spotify_capture_failed"
-                    self._error_detail = f"PID {pid}: {detail}"
-                self._tap_active = False
-                self._tap_requested_pid = 0
-                self._tap_token = self._set_tap_desired(0)
+                had_current = bool(event[4]) if len(event) > 4 else False
+                self._tap_retrying = True
+                if had_current:
+                    logging.warning(
+                        "Spotify tap rotation failed; keeping the current stream: %s",
+                        detail,
+                    )
+                else:
+                    self._tap_active = False
+                    if self._music_on:
+                        self._error = "spotify_capture_failed"
+                        self._error_detail = f"PID {pid}: {detail}"
+                        logging.warning(
+                            "Spotify capture unavailable (pid=%d); retrying: %s",
+                            pid,
+                            detail,
+                        )
 
     def _system_loop(self, recorder, chunk: int) -> None:
         """Desktop-loopback fallback capture thread."""
@@ -854,28 +1041,68 @@ class AudioEngine:
         if CAPTURE_MODE == CAPTURE_SPOTIFY:
             self._poll_tap_events()
             if self._music_on:
-                if self._spotify_pid <= 0:
-                    if self._flow_active:
-                        self._arm_flow(None, TAP_RATE, active=False)
-                    if self._tap_requested_pid != 0:
-                        self._tap_requested_pid = 0
-                        self._tap_token = self._set_tap_desired(0)
-                    self._tap_active = False
-                    self._music_on = False
-                    self._error = "spotify_missing"
-                    self._error_detail = "Spotify.exe is not running"
-                    return
-                if self._tap_requested_pid != self._spotify_pid:
-                    if self._flow_active:
-                        self._arm_flow(None, TAP_RATE, active=False)
-                    self._tap_requested_pid = self._spotify_pid
-                    self._tap_token = self._set_tap_desired(self._spotify_pid)
-                    self._tap_active = False
+                now = time.perf_counter()
+                pid = self._spotify_pid
+                if pid <= 0:
+                    # A failed process snapshot or a restarting Spotify looks
+                    # like pid 0 for a moment. Hold the gate through short
+                    # absences; only sustained absence closes it.
+                    if self._spotify_gone_since is None:
+                        self._spotify_gone_since = now
+                    gone_for = now - self._spotify_gone_since
+                    if gone_for >= SPOTIFY_GONE_S:
+                        if self._flow_active:
+                            self._arm_flow(None, TAP_RATE, active=False)
+                        if self._tap_requested_pid != 0:
+                            self._tap_requested_pid = 0
+                            self._tap_token = self._set_tap_desired(0)
+                        self._tap_active = False
+                        self._tap_retrying = False
+                        self._tap_silent = False
+                        self._music_on = False
+                        self._error = "spotify_missing"
+                        self._error_detail = "Spotify.exe is not running"
+                        logging.warning(
+                            "Spotify absent for %.1f s; music gate closed", gone_for
+                        )
+                        return
+                else:
+                    if self._spotify_gone_since is not None:
+                        logging.info("Spotify is back (pid=%d)", pid)
+                        self._spotify_gone_since = None
+                    if self._tap_requested_pid != pid:
+                        # Keep the ring and the current queue attached while the
+                        # supervisor builds the replacement (make-before-break).
+                        logging.info("Spotify capture requested for pid %d", pid)
+                        self._tap_requested_pid = pid
+                        self._tap_token = self._set_tap_desired(pid)
+                    if self._flow_active and self._tap_active:
+                        silent = now - self._tap_last_audio_at
+                        self._tap_silent = silent >= TAP_SILENT_UI_S
+                        if silent >= TAP_STALL_MIN_S:
+                            if now >= self._tap_rebuild_at:
+                                if not self._tap_stall_announced:
+                                    self._tap_stall_announced = True
+                                    logging.warning(
+                                        "Spotify tap silent for %.1f s; rebuilding",
+                                        silent,
+                                    )
+                                self._tap_token = self._set_tap_desired(
+                                    self._tap_requested_pid or pid
+                                )
+                                self._tap_rebuild_at = now + self._tap_stall_backoff
+                                self._tap_stall_backoff = min(
+                                    TAP_STALL_MAX_S,
+                                    self._tap_stall_backoff * TAP_RETRY_GROWTH,
+                                )
+                    else:
+                        self._tap_silent = False
             elif self._flow_active and self._level < 0.01:
                 self._arm_flow(None, TAP_RATE, active=False)
                 self._tap_requested_pid = 0
                 self._tap_token = self._set_tap_desired(0)
                 self._tap_active = False
+                self._tap_silent = False
         else:
             # System fallback: the capture thread runs for the engine lifetime.
             # A fresh queue on every arm discards whatever accumulated while off.
@@ -889,6 +1116,12 @@ class AudioEngine:
         self._drain_capture()
         self._check_prefill()
 
+    def _tap_silent_s(self) -> float:
+        """Seconds since the tap last delivered non-zero audio."""
+        if self._tap_last_audio_at <= 0.0 or not self._tap_active:
+            return 0.0
+        return max(0.0, time.perf_counter() - self._tap_last_audio_at)
+
     def _drain_capture(self) -> None:
         buffer = self._cap_queue
         ring = self._ring
@@ -899,6 +1132,13 @@ class AudioEngine:
                 block = buffer.get_nowait()
             except queue.Empty:
                 break
+            if block.size and float(np.max(np.abs(block))) > TAP_SIGNAL_FLOOR:
+                if self._tap_stall_announced:
+                    logging.info("Spotify capture audio is back")
+                self._tap_last_audio_at = time.perf_counter()
+                self._tap_stall_announced = False
+                self._tap_rebuild_at = 0.0
+                self._tap_stall_backoff = TAP_STALL_MIN_S
             ring.push(block)
 
     def _check_prefill(self) -> None:
@@ -948,6 +1188,27 @@ class AudioEngine:
         self._music_hold = 0
         return data
 
+    def _update_duck(self, rms: float, frames: int, rate: int) -> float:
+        """Return the music multiplier for the optional local-mic duck.
+
+        Only the local microphone drives this envelope. Discord peer audio
+        never reaches this path. The depth is fixed and shallow, so the song
+        stays audible while the user speaks.
+        """
+        if not self._duck_enabled:
+            self._duck_level = 0.0
+            return 1.0
+        target = 1.0 if rms >= DUCK_THRESHOLD else 0.0
+        tau = DUCK_ATTACK_S if target > self._duck_level else DUCK_RELEASE_S
+        chunk_s = frames / float(rate) if rate > 0 else CHUNK_MS / 1000.0
+        coeff = 1.0 - math.exp(-chunk_s / max(tau, 1e-3))
+        self._duck_level += (target - self._duck_level) * coeff
+        if self._duck_level < 1e-3:
+            self._duck_level = 0.0
+        elif self._duck_level > 0.999:
+            self._duck_level = 1.0
+        return 1.0 - (1.0 - DUCK_DEPTH) * self._duck_level
+
     def _pop_mic(self, chunk: int) -> np.ndarray | None:
         buffer = self._mic_queue
         if buffer is None:
@@ -982,14 +1243,21 @@ class AudioEngine:
             self._level = target
 
         mic_peak = 0.0
+        mic_rms = 0.0
         mic_block = None
         mic_raw = self._pop_mic(frames)
         if mic_raw is not None and mic_raw.size:
             mic_peak = float(np.max(np.abs(mic_raw)))
+            mic_rms = float(
+                np.sqrt(np.mean(np.square(mic_raw.astype(np.float64))))
+            )
             mic_block = _as_stereo(mic_raw, frames)
         self._track_mic_health(mic_block is not None, mic_peak)
+        duck_gain = self._update_duck(mic_rms, frames, rate)
 
-        mixed = music.astype(np.float64) * (self._level * self._music_gain)
+        mixed = music.astype(np.float64) * (
+            self._level * self._music_gain * duck_gain
+        )
         if self._mic_passthrough and mic_block is not None:
             mixed = mixed + mic_block * (self._mic_gain * MIC_TRIM)
         mixed = _soft_limit(mixed)
@@ -1200,5 +1468,7 @@ class AudioEngine:
             self._peak_mic = 0.0
             self._mic_quiet_since = None
             self._mic_dead = False
+            self._spotify_gone_since = None
+            self._duck_level = 0.0
             self._ring = None
             _end_timer()

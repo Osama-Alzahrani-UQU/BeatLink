@@ -34,7 +34,11 @@ Mic ─────┘
 
 The music runs through a gate controlled by the big button. The microphone path stays open while BeatLink is running if Mic passthrough is enabled; pressing Stop closes the music only.
 
-The music level never changes on its own. Voices, Discord call audio and system sounds do not lower the song. Capture runs through a 3 s ring buffer with an adaptive resampler, and the cable stream is written in exact blocks from a 500 ms WASAPI buffer, so the song stays continuous even when Windows schedules the app late. BeatLink also forces the `CABLE Input` endpoint to 100% and unmuted at start, so nothing upstream attenuates the mix.
+The music level never changes on its own unless **Duck music while I speak** is enabled. That switch uses the local microphone only: Discord voices, call audio and system sounds never lower the song, and the duck is shallow (about -2 dB), so the music stays audible. Capture runs through a 3 s ring buffer with an adaptive resampler, and the cable stream is written in exact blocks from a 500 ms WASAPI buffer, so the song stays continuous even when Windows schedules the app late. BeatLink also forces the `CABLE Input` endpoint to 100% and unmuted at start, so nothing upstream attenuates the mix.
+
+Discord pauses Spotify after roughly 30 seconds of continuous voice transmission while Spotify is playing. BeatLink transmits continuously by design, so that timer always trips. BeatLink never controls playback: it does not press play, pause, skip or stop. It captures the song whenever Spotify is playing and goes silent when Spotify is paused. The pause itself comes from Discord; the fixes are Push-to-Talk, a higher voice-activity threshold, or disconnecting Spotify under Discord **User Settings > Connections**.
+
+The process loopback is supervised. A ProcTap stream can keep returning zero blocks after its native stream dies, so liveness is measured from non-zero audio rather than block count. A silent tap is rebuilt with exponential backoff while the music gate stays open, and the replacement is started before the old stream is closed. A failed build retries; it does not switch the app off. Only six seconds of genuine Spotify absence closes the gate.
 
 If `proc-tap` cannot be imported, BeatLink falls back to desktop loopback through `soundcard`. That path captures everything playing on the selected output device, including Discord, so it is a compatibility fallback rather than the normal mode.
 
@@ -44,7 +48,9 @@ If `proc-tap` cannot be imported, BeatLink falls back to desktop loopback throug
 - **Isolated Spotify capture** — process loopback, not desktop loopback. No Discord echo and no game audio in the cable.
 - **Microphone passthrough** — add your voice to the same cable, with an independent level.
 - **Hot levels, no hard clipping** — music and mic run from 0% to 200%; anything above 100% passes through a soft limiter instead of clipping.
-- **Constant music level** — no ducking, no sidechain and no level pumping while you or your friends speak.
+- **Constant music level by default** — no ducking, no sidechain and no level pumping while you or your friends speak. An optional switch lowers the song slightly for your own microphone only; the music never goes silent.
+- **Self-healing Spotify capture** — a silent or dead process loopback is rebuilt with backoff while the music gate stays open.
+- **Playback-safe** — BeatLink never presses play, pause, skip or stop. It only carries the audio while Spotify is playing; Discord's own auto-pause is left to Discord settings.
 - **Device pickers** — choose any output and microphone, or leave both on `Automatic (System)`.
 - **Cable detection** — reports whether VB-Cable is installed and offers a setup guide.
 - **Always on top** — pin the compact frameless window over the game or Discord.
@@ -114,7 +120,8 @@ Do not select your physical microphone as the Discord input. Discord must listen
 
 - **Music** — Spotify gain inside the mix. Default 100%, range 0–200%.
 - **Mic** — microphone gain inside the mix. Default 80%, range 0–200%.
-- **Mic passthrough** — off shares music only. On adds your voice. The switch is independent of the music gate.
+- **Mic passthrough** - off shares music only. On adds your voice. The switch is independent of the music gate.
+- **Duck music while I speak** — off by default. On lowers the song to 78% while your own microphone is above the speech threshold, with an 80 ms attack and a 350 ms release. It never reaches silence, and Discord peer audio cannot trigger it.
 
 Levels above 100% are boosted and then softly limited, so a quiet track can be raised without hard clipping the cable. Below the limiter knee the signal is untouched. The `CABLE Input` endpoint volume is set to 100% and unmuted when the engine starts; Discord input volume should also stay at 100%.
 
@@ -126,6 +133,7 @@ Levels above 100% are boosted and then softly limited, so a quiet track can be r
 - Input Volume is 100%.
 - Use headphones when Mic passthrough is on; otherwise open speakers can feed back into the microphone.
 - If friends hear an echo of their own voices, check that BeatLink is in Spotify capture mode, not the desktop fallback.
+- Discord may pause Spotify after about 30 s of continuous mic transmission. BeatLink never presses play or pause; enable Push-to-Talk or disconnect Spotify under Discord **User Settings > Connections** if the song should keep playing through long calls.
 
 ## Troubleshooting
 
@@ -137,6 +145,7 @@ Levels above 100% are boosted and then softly limited, so a quiet track can be r
 | `The microphone is sending no audio` | Check the mic mute switch, Windows microphone privacy, and the selected device. Try another microphone. The warning only appears while ON AIR. |
 | `Spotify is not open` | Start the Spotify desktop app (not the web player) and press the button again. |
 | Spotify is open but no track appears | Start playback once. BeatLink reads the track from the Spotify window title. |
+| Song goes quiet or stops by itself | Discord pauses Spotify during long voice transmission, and BeatLink does not control playback. Remove Spotify in Discord **User Settings > Connections** or use Push-to-Talk. Check `beatlink.log` for `Spotify tap` or `music gate closed` lines to rule out capture failure. |
 | Song is quiet for friends | Set the Windows volume mixer for BeatLink and Spotify to 100%, `CABLE Input` to 100%, and Discord Input Volume to 100%. BeatLink also sets the cable endpoint to 100% on start. |
 | Crackling or dropouts | Set Spotify, Discord and the cable to 48 kHz in Windows Sound settings. Close applications that hold the endpoint exclusively. Check `beatlink.log` for the reported rate. |
 | App does not open | Confirm Python 3.12 and WebView2 are installed, run `run.bat` from the project folder, then read `beatlink.log`. |
@@ -176,6 +185,7 @@ BeatLink writes `config.json` next to `app.py` when a setting changes. The file 
 | `music_gain` | `1.0` | Spotify gain, 0–2 (0–200%). |
 | `mic_gain` | `0.8` | Microphone gain, 0–2 (0–200%). |
 | `mic_passthrough` | `true` | Mix the microphone into the cable. |
+| `duck_when_speaking` | `false` | Lower the music slightly while the local microphone speaks. |
 | `on_top` | `false` | Always-on-top window. |
 
 Device names are intentionally empty by default, so a fresh clone stays portable and no hardware identity is stored in the repository.
@@ -189,6 +199,7 @@ Device names are intentionally empty by default, so a fresh clone stays portable
 - A fractional resampler trims at most ±500 ppm from the ring read rate to absorb the small clock difference between the capture stream and the cable endpoint; the ring stays near 350 ms.
 - The cable player is opened with a 500 ms WASAPI buffer. The worker writes exact-frame 20 ms chunks whenever padding falls below the watermark; `soundcard`'s own `play()` is bypassed because 0.4.3 releases more frames than it fills when a partial block is available.
 - The mix passes through a soft limiter above 0.8 so 200% levels cannot hard-clip.
+- The tap is rebuilt on a stall detected from non-zero RMS, not block count: a dead ProcTap stream still returns 100 zero blocks per second. Replacement is make-before-break, retries back off from 0.5 s to 15 s, and the music gate survives the whole cycle.
 - The UI polls status through the pywebview bridge; the engine snapshots per block and validates each device before opening a stream.
 
 ## Privacy

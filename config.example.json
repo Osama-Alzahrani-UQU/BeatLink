@@ -4,5 +4,6 @@
   "music_gain": 1.0,
   "mic_gain": 0.8,
   "mic_passthrough": true,
+  "duck_when_speaking": false,
   "on_top": false
 }

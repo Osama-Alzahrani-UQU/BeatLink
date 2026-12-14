@@ -79,8 +79,16 @@ class Api:
                 pid = find_spotify_pid()
             except Exception:
                 logging.exception("Spotify PID lookup failed")
-                pid = 0
-            self._engine.set_spotify_pid(pid)
+                pid = None
+            if pid is None:
+                # A failed Toolhelp snapshot is not proof that Spotify exited.
+                # Keep the last known PID so the gate and the tap stay up.
+                logging.warning(
+                    "Spotify PID snapshot failed; keeping pid %d",
+                    self._engine.spotify_pid,
+                )
+            else:
+                self._engine.set_spotify_pid(pid)
         return self._engine.spotify_pid
 
     def _params(self) -> EngineParams:
@@ -90,6 +98,7 @@ class Api:
             music_gain=clamp_gain(self._cfg.get("music_gain", 1.0)),
             mic_gain=clamp_gain(self._cfg.get("mic_gain", 0.8)),
             mic_passthrough=bool(self._cfg.get("mic_passthrough", True)),
+            duck_when_speaking=bool(self._cfg.get("duck_when_speaking", False)),
         )
 
     def _start_engine(self) -> None:
@@ -226,6 +235,12 @@ class Api:
         self._cfg.set("mic_passthrough", value)
         self._engine.mic_passthrough = value
         return {"mic_passthrough": value}
+
+    def set_duck_when_speaking(self, enabled: bool) -> dict:
+        value = bool(enabled)
+        self._cfg.set("duck_when_speaking", value)
+        self._engine.duck_when_speaking = value
+        return {"duck_when_speaking": value}
 
     def set_on_top(self, enabled: bool) -> dict:
         value = bool(enabled)

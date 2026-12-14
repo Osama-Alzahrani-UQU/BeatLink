@@ -9,7 +9,7 @@
     device_missing: "The selected audio device is no longer available",
     engine_failed: "The audio engine could not start — check beatlink.log",
     spotify_missing: "Open Spotify, then press the share button",
-    spotify_capture_failed: "Could not capture Spotify audio — check beatlink.log",
+    spotify_capture_failed: "Spotify capture was interrupted — BeatLink is reconnecting",
   };
 
   const state = {
@@ -23,6 +23,7 @@
     lastError: "",
     peaks: { music: 0, mic: 0 },
     passthrough: true,
+    duck: false,
     micDead: false,
     saveTimer: null,
   };
@@ -331,6 +332,22 @@
     musicRange.addEventListener("change", saveGains);
     micRange.addEventListener("change", saveGains);
 
+    const duckSwitch = $("sw-duck");
+    duckSwitch.addEventListener("click", async () => {
+      const api = bridge();
+      if (!api) return;
+      const next = !duckSwitch.classList.contains("on");
+      state.duck = next;
+      duckSwitch.classList.toggle("on", next);
+      duckSwitch.setAttribute("aria-checked", next ? "true" : "false");
+      try {
+        await api.set_duck_when_speaking(next);
+        toast(next ? "Music lowers slightly while you speak" : "Music level stays constant", "ok", 2200);
+      } catch (err) {
+        toast("Could not change the duck setting", "error");
+      }
+    });
+
     const micSwitch = $("sw-mic");
     micSwitch.addEventListener("click", async () => {
       const api = bridge();
@@ -434,6 +451,10 @@
       state.passthrough = !!cfg.mic_passthrough;
       $("sw-mic").classList.toggle("on", state.passthrough);
       $("sw-mic").setAttribute("aria-checked", state.passthrough ? "true" : "false");
+
+      state.duck = !!cfg.duck_when_speaking;
+      $("sw-duck").classList.toggle("on", state.duck);
+      $("sw-duck").setAttribute("aria-checked", state.duck ? "true" : "false");
 
       applyCaptureMode(data.capture || "spotify");
       applyStatus(data.status);
