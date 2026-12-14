@@ -46,7 +46,7 @@ If `proc-tap` cannot be imported, BeatLink falls back to desktop loopback throug
 - **Device pickers** — choose any output and microphone, or leave both on `Automatic (System)`.
 - **Cable detection** — reports whether VB-Cable is installed and offers a setup guide.
 - **Always on top** — pin the compact frameless window over the game or Discord.
-- **Local settings** — JSON config, no account, no telemetry, no network calls.
+- **Local settings** — JSON config, no account, no telemetry, no network calls of its own.
 
 ## Requirements
 
@@ -202,7 +202,7 @@ Device names are intentionally empty by default, so a fresh clone stays portable
 ## Privacy
 
 - No Spotify account, OAuth flow, API key or client secret.
-- No analytics, no telemetry, no network requests.
+- No analytics or telemetry. BeatLink makes no network requests of its own.
 - Audio stays on the machine and is routed to the local VB-Cable device.
 - `config.json` and `beatlink.log` stay in the project folder and are gitignored.
 
